@@ -103,6 +103,14 @@ enum LanguageWorkbookSmokeTests {
         model.savePendingChanges { savedCallback = true }; try wait(model)
         try WorkspaceSmokeTests.require(!savedCallback && model.pendingChangeCount == 1 && model.errorMessage != nil,
             "框架原表外部改动未阻止写回或导表回调")
+        model.ensureProject(available: [project], preferredProjectID: project.id, reloadCurrent: true)
+        try wait(model)
+        let reloadedDraft = model.translation(for: try entry(model), languageCode: "en")
+        try WorkspaceSmokeTests.require(model.selectedWorkbookKind == .framework &&
+            model.workbook?.entries.first(where: { $0.key == first.key })?.translations["en"] == "external change" &&
+            reloadedDraft == "pending conflict" &&
+            model.pendingChangeCount == 1 && model.errorMessage != nil,
+            "重新进入多语言页未读取最新内容，或丢失框架选择、草稿及冲突提示")
         let otherData = root.appendingPathComponent("Other/Datas")
         try manager.createDirectory(at: otherData, withIntermediateDirectories: true)
         try manager.copyItem(at: main, to: otherData.appendingPathComponent("TbLanguage.xlsx"))
@@ -114,6 +122,12 @@ enum LanguageWorkbookSmokeTests {
             "无框架表项目错误显示框架入口或模糊匹配故事表")
         model.selectWorkbook(.framework, in: other)
         try WorkspaceSmokeTests.require(model.selectedWorkbookKind == .main, "无框架表时错误切换")
+        try manager.copyItem(at: frame, to: otherData.appendingPathComponent("TbFrameLanguage.xlsx"))
+        model.ensureProject(available: [project, other], preferredProjectID: other.id, reloadCurrent: true)
+        try wait(model)
+        try WorkspaceSmokeTests.require(model.availableWorkbookKinds == [.main, .framework] &&
+            model.selectedWorkbookKind == .main,
+            "重新进入多语言页未发现新增框架语言表，或错误切换了当前语言表")
         model.select(project: project); try wait(model)
         let returnedDraft = model.translation(for: try entry(model), languageCode: "en")
         try WorkspaceSmokeTests.require(model.selectedWorkbookKind == .framework && model.pendingChangeCount == 1 &&

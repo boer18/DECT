@@ -1153,7 +1153,7 @@ final class LanguageBrowserViewModel: ObservableObject {
         return workbook?.entries.first { $0.id == selectedEntryID }
     }
 
-    func ensureProject(available projects: [ExportProject], preferredProjectID: String?) {
+    func ensureProject(available projects: [ExportProject], preferredProjectID: String?, reloadCurrent: Bool = false) {
         guard !projects.isEmpty else {
             guard persistDrafts() else { return }
             workbook = nil
@@ -1166,7 +1166,7 @@ final class LanguageBrowserViewModel: ObservableObject {
         let preferredID = preferredProjectID ?? selectedProjectID
             ?? defaults.string(forKey: Self.selectedLanguageProjectDefaultsKey)
         let project = projects.first { $0.id == preferredID } ?? projects.first
-        if let project, project.id != selectedProjectID || workbook == nil {
+        if let project, project.id != selectedProjectID || workbook == nil || reloadCurrent {
             select(project: project)
         }
     }
@@ -2530,7 +2530,7 @@ struct LanguageBrowserView: View {
                 entryDetail
             }
         }
-        .task { model.ensureProject(available: projects, preferredProjectID: preferredProjectID) }
+        .task { model.ensureProject(available: projects, preferredProjectID: preferredProjectID, reloadCurrent: true) }
         .onChange(of: projects) { _, newProjects in
             model.ensureProject(available: newProjects, preferredProjectID: preferredProjectID)
         }

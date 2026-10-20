@@ -111,7 +111,7 @@ enum AppHelpContent {
             icon: "character.book.closed",
             summary: "读取当前项目的 TbLanguage.xlsx 或 TbFrameLanguage.xlsx，批量补齐缺失翻译、保存并导表，还可以做翻译一致性检查。",
             blocks: [
-                AppHelpBlock("游戏与框架多语言", text: "默认读取游戏主语言表；当前项目存在 TbFrameLanguage.xlsx 时，显示“游戏多语言 / 框架多语言”切换，框架表可以位于 FrameWork 等子目录中。顶部会显示当前写入的文件名，全部操作只处理当前选中的语言表。没有框架表的项目不显示该选项。“重新读取”也会更新框架表是否存在。"),
+                AppHelpBlock("游戏与框架多语言", text: "默认读取游戏主语言表；当前项目存在 TbFrameLanguage.xlsx 时，显示“游戏多语言 / 框架多语言”切换，框架表可以位于 FrameWork 等子目录中。每次进入多语言页签时自动重新读取列表，并更新框架选项；保留当前语言表选择、搜索筛选和未保存草稿，外部修改冲突仍会提示。翻译、保存等任务进行中不打断操作，也可点击“重新读取”手动刷新。顶部会显示当前写入的文件名，全部操作只处理当前选中的语言表。没有框架表的项目不显示该选项。"),
                 AppHelpBlock("翻译前设置", text: "第一次使用翻译功能时，工具会提示打开“翻译 API 设置”。每位使用者都需要填写本工具自己的 API Key；Key、API URL 和 Model 会保存在本工具的本机设置中。工具不会读取或复用 TCST 的 Key。"),
                 AppHelpBlock("顶部操作", bullets: [
                     "“翻译全部缺失”只处理当前选中语言表中空白的语言单元格。",
