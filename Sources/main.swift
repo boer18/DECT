@@ -2348,18 +2348,10 @@ final class ExportViewModel: ObservableObject {
 
     func export(project: ExportProject, kind: TableExportKind = .game) {
         guard !isExporting else { return }
-        let layout: LubanProjectLayout
-        if kind == .framework {
-            guard let framework = ProjectConfigurationResolver.frameworkLayout(in: project) else {
-                state = .failed("框架导表入口不可用")
-                log = "无法导出框架表：请检查 \(project.configurationRootURL.path) 中的 gen_framework.sh、luban_framework.conf 及框架数据目录。未执行普通导表脚本。\n"
-                return
-            }
-            layout = framework
-        } else {
-            layout = LubanProjectLayout(configurationRootURL: project.configurationRootURL,
-                dataRootURL: project.dataRootURL, generatorURL: project.generatorURL,
-                lubanConfigURL: project.configurationRootURL.appendingPathComponent("luban.conf"))
+        guard let layout = ProjectConfigurationResolver.exportLayout(in: project, kind: kind) else {
+            state = .failed("框架导表入口不可用")
+            log = "无法导出框架表：请检查 \(project.configurationRootURL.path) 中的 gen_framework.sh、luban_framework.conf 及框架数据目录。未执行普通导表脚本。\n"
+            return
         }
         selectedID = project.id
         activeExportKind = kind
@@ -2377,22 +2369,10 @@ final class ExportViewModel: ObservableObject {
             appendLog("Luban 运行时：\(runtime.description)\n")
         }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [layout.generatorURL.path]
-        // Each project script is run from its own configuration directory. This
-        // preserves relative paths for both Config and nested layouts such as
-        // TCR/trunk/LubanConfig.
-        process.currentDirectoryURL = layout.configurationRootURL
-        var environment = ProcessInfo.processInfo.environment
-        let environmentOverrides = ProjectConfigurationResolver.dotnetEnvironmentOverrides(for: layout.generatorURL)
-        if !environmentOverrides.isEmpty {
-            for (key, value) in environmentOverrides {
-                environment[key] = value
-            }
+        let process = ProjectConfigurationResolver.exportProcess(for: layout)
+        if !ProjectConfigurationResolver.dotnetEnvironmentOverrides(for: layout.generatorURL).isEmpty {
             appendLog("运行时兼容：检测到旧版 Luban，已仅为本次导表启用 DOTNET_ROLL_FORWARD=Major；工程脚本未修改。\n\n")
         }
-        process.environment = environment
 
         let standardOutput = Pipe()
         let standardError = Pipe()
@@ -3022,6 +3002,16 @@ struct ContentView: View {
 
 #if !SMOKE_TEST
 @main
+struct DECTEntryPoint {
+    @MainActor static func main() {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.first == "--mcp" {
+            Foundation.exit(DECTMCPServer.run(Array(arguments.dropFirst())))
+        }
+        OneClickTableExportApp.main()
+    }
+}
+
 struct OneClickTableExportApp: App {
     @NSApplicationDelegateAdaptor(WorkspaceApplicationDelegate.self) var appDelegate
     @StateObject private var menuRouter = WorkspaceMenuRouter()
@@ -3079,6 +3069,16 @@ struct OneClickTableExportApp: App {
 struct LanguageReaderSmokeTest {
     @MainActor static func main() {
         let paths = Array(CommandLine.arguments.dropFirst())
+        if paths.first == "--clipboard-smoke" {
+            do { try WorkspaceSmokeTests.clipboard() }
+            catch { fputs("粘贴回归失败：\(error.localizedDescription)\n", stderr); Foundation.exit(1) }
+            return
+        }
+        if paths.first == "--audio-smoke" {
+            do { try AudioWorkspaceSmokeTests.run(projectPaths: Array(paths.dropFirst())) }
+            catch { fputs("音频回归失败：\(error.localizedDescription)\n", stderr); Foundation.exit(1) }
+            return
+        }
         if paths.first == "--project-presentation-smoke" {
             do { try ProjectPresentationSmokeTests.run() }
             catch { fputs("项目显示设置回归失败：\(error.localizedDescription)\n", stderr); Foundation.exit(1) }

@@ -3,6 +3,49 @@ import AppKit
 import Foundation
 
 enum WorkspaceSmokeTests {
+    @MainActor static func clipboard() throws {
+        let pasteboard = NSPasteboard(name: .init("DECT-clipboard-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        let sheet = GridSheet(name: "Test", archivePath: "xl/worksheets/sheet1.xml")
+        let editor = GridEditorModel()
+        editor.snapshot = GridSnapshot(fileURL: URL(fileURLWithPath: "/tmp/unused.xlsx"), fingerprint: Data(),
+                                       sheets: [sheet], sheet: sheet, cells: [
+                                        GridAddress(row: 3, column: 2): GridCell(text: "old", formula: false)
+                                       ], rowCount: 20, columnCount: 8)
+        let start = GridAddress(row: 2, column: 1)
+        let end = GridAddress(row: 3, column: 2)
+        editor.select(row: start.row, column: start.column, extending: false)
+        pasteboard.setString("first second next", forType: .string)
+        pasteboard.setString("first\tsecond\r\nnext\t", forType: .tabularText)
+        editor.paste(from: pasteboard)
+        try require(editor.text(start) == "first" && editor.text(GridAddress(row: 2, column: 2)) == "second" &&
+                    editor.text(GridAddress(row: 3, column: 1)) == "next" && editor.text(end).isEmpty &&
+                    editor.anchor == start && editor.extent == end, "制表符粘贴未按两列写入选区，或空白格未清除旧值")
+        editor.undo()
+        try require(editor.text(start).isEmpty && editor.text(end) == "old", "无法一次撤销多列粘贴")
+
+        pasteboard.clearContents()
+        pasteboard.setString("第一格第二格", forType: .string)
+        pasteboard.setString("""
+        <html><body><table><tbody>
+        <tr><td>第一格<br>换行</td><td>第二格 &amp; 2</td></tr>
+        <tr><td colspan='2'>保留合并空位</td></tr>
+        </tbody></table></body></html>
+        """, forType: .html)
+        let rich = try GridClipboard.values(from: pasteboard)
+        try require(rich == [["第一格\n换行", "第二格 & 2"], ["保留合并空位", ""]], "HTML 表格粘贴丢列、Unicode 或单元格内换行：\(String(describing: rich))")
+        editor.paste(from: pasteboard)
+        try require(editor.text(start) == "第一格\n换行" && editor.text(GridAddress(row: 2, column: 2)) == "第二格 & 2",
+                    "富文本表格未通过编辑器粘贴入口")
+
+        pasteboard.clearContents()
+        pasteboard.setString("a, b", forType: .string)
+        let plain = try GridClipboard.values(from: pasteboard)
+        try require(plain == [["a, b"]], "普通文本中的逗号被错误拆列")
+        try require(GridClipboard.decode("\"literal\tother") == [["\"literal", "other"]], "未闭合引号吞掉下一列")
+        print("粘贴回归通过：TSV/HTML 两列、空单元格、格内换行、Unicode、撤销和普通文本")
+    }
+
     @MainActor static func compareAndTabs(_ source: String) throws {
         var originalCells: [GridAddress: GridCell] = [:], shiftedCells: [GridAddress: GridCell] = [:]
         for row in 0..<3000 {

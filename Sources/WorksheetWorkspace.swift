@@ -605,9 +605,13 @@ enum GridWorkbookIO {
                 throw WorkspaceError(message: "相邻单元格核验失败，原表未修改。")
             }
         }
-        guard try fingerprint(snapshot.fileURL) == snapshot.fingerprint else { throw WorkspaceError(message: "保存期间原表发生变化，编辑已保留，请重新核对。") }
-        _ = try manager.replaceItemAt(snapshot.fileURL, withItemAt: replacement)
-        return try read(snapshot.fileURL, sheetPath: snapshot.sheet.archivePath)
+        return try ProjectWriteLock.withLock(for: snapshot.fileURL) {
+            guard try fingerprint(snapshot.fileURL) == snapshot.fingerprint else {
+                throw WorkspaceError(message: "保存期间原表发生变化，编辑已保留，请重新核对。")
+            }
+            _ = try manager.replaceItemAt(snapshot.fileURL, withItemAt: replacement)
+            return try read(snapshot.fileURL, sheetPath: snapshot.sheet.archivePath)
+        }
     }
     static func formulaBody(_ value: String) -> String? {
         let clean = cleanText(value)
@@ -632,22 +636,53 @@ enum GridClipboard {
         }.joined(separator: "\t") }.joined(separator: "\n")
     }
     static func decode(_ text: String) -> [[String]] {
-        let chars = Array(text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n"))
-        var rows: [[String]] = [], row: [String] = [], cell = "", quoted = false, i = 0
-        while i < chars.count {
-            let c = chars[i]
-            if c == "\"" {
-                if quoted && i + 1 < chars.count && chars[i + 1] == "\"" { cell.append(c); i += 1 }
-                else if quoted { quoted = false }
-                else if cell.isEmpty { quoted = true }
-                else { cell.append(c) }
-            } else if !quoted && c == "\t" { row.append(cell); cell = "" }
-            else if !quoted && c == "\n" { row.append(cell); rows.append(row); row = []; cell = "" }
-            else { cell.append(c) }
-            i += 1
-        }
-        if !row.isEmpty || !cell.isEmpty || rows.isEmpty { row.append(cell); rows.append(row) }
+        decode(text, separator: "\t")
+    }
+
+    static func decode(_ text: String, separator: Character) -> [[String]] {
+        let characters = Array(text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n"))
+        var rows: [[String]] = []
+        var row: [String] = []
+        var index = 0
+        repeat {
+            if index < characters.count, characters[index] == "\"",
+               let (value, next) = quotedField(in: characters, startingAt: index, separator: separator) {
+                row.append(value)
+                index = next
+            } else {
+                let start = index
+                while index < characters.count, characters[index] != separator, characters[index] != "\n" { index += 1 }
+                row.append(String(characters[start..<index]))
+            }
+            if index == characters.count || characters[index] == "\n" {
+                rows.append(row)
+                row = []
+            }
+            if index == characters.count { break }
+            let followsSeparator = characters[index] == separator
+            index += 1
+            if index == characters.count && !followsSeparator { break }
+        } while true
         return rows
+    }
+
+    private static func quotedField(in characters: [Character], startingAt start: Int,
+                                    separator: Character) -> (String, Int)? {
+        var value = ""
+        var index = start + 1
+        while index < characters.count {
+            let character = characters[index]
+            index += 1
+            if character == "\"" {
+                if index == characters.count || characters[index] == separator || characters[index] == "\n" {
+                    return (value, index)
+                }
+                guard characters[index] == "\"" else { return nil }
+                index += 1
+            }
+            value.append(character)
+        }
+        return nil
     }
 }
 
@@ -1403,12 +1438,21 @@ final class GridEditorModel: ObservableObject {
     func copy() {
         let values = rows.map { row in columns.map { inputText(GridAddress(row: row, column: $0)) } }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(GridClipboard.encode(values), forType: .string)
+        let text = GridClipboard.encode(values)
+        NSPasteboard.general.setString(text, forType: .string)
+        NSPasteboard.general.setString(text, forType: .tabularText)
         message = "已复制 \(rows.count) 行 × \(columns.count) 列"; isError = false
     }
-    func paste() {
-        guard let value = NSPasteboard.general.string(forType: .string) else { return }
-        let values = GridClipboard.decode(value), count = values.reduce(0) { $0 + $1.count }
+    func paste(from pasteboard: NSPasteboard = .general) {
+        guard !isBusy, snapshot != nil else { return }
+        let values: [[String]]
+        do {
+            guard let contents = try GridClipboard.values(from: pasteboard) else { return }
+            values = contents
+        } catch {
+            message = error.localizedDescription; isError = true; return
+        }
+        let count = values.reduce(0) { $0 + $1.count }
         guard count <= 50_000, columns.lowerBound + (values.map(\.count).max() ?? 0) <= 256,
               rows.lowerBound + values.count <= 1_048_576 else {
             message = "单次最多粘贴 50,000 个单元格，内置视图支持前 256 列。"; isError = true; return
@@ -1419,7 +1463,13 @@ final class GridEditorModel: ObservableObject {
         } }
         let start = GridAddress(row: rows.lowerBound, column: columns.lowerBound)
         edit(updates)
-        if !isError { anchor = start; extent = GridAddress(row: start.row + values.count - 1, column: start.column + (values.map(\.count).max() ?? 1) - 1); revision += 1 }
+        axisSelection = nil
+        anchor = start
+        let width = values.map(\.count).max() ?? 1
+        extent = GridAddress(row: start.row + values.count - 1, column: start.column + width - 1)
+        message = "已粘贴 \(values.count) 行 × \(width) 列"
+        isError = false
+        revision += 1
     }
     func clearSelection() { edit(Dictionary(uniqueKeysWithValues: rows.flatMap { row in columns.map { (GridAddress(row: row, column: $0), "") } })) }
     func undo() {

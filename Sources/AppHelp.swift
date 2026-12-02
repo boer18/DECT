@@ -41,6 +41,17 @@ enum AppHelpContent {
             ]
         ),
         AppHelpTopic(
+            id: "audio",
+            title: "试听与导入音频",
+            icon: "waveform",
+            summary: "在音频工作区浏览当前项目的音乐和音效，导入文件时自动生成 AudioConfig。",
+            blocks: [
+                AppHelpBlock("试听", text: "切换顶部项目后打开“音频”。点击每行的播放按钮，使用底栏暂停、拖动进度或调整试听音量。OGG 默认归为音乐，WAV 通常归为音效。"),
+                AppHelpBlock("导入", text: "点“导入音频”或把多个文件拖到音频工作区任意位置，确认文件和目标目录后点击“导入并生成配置”。音乐默认选中项目已有的 bgm 目录，导入时可以修改。同名资源会保留。"),
+                AppHelpBlock("给已有音频补配置", text: "筛选“待处理”。已有 Unity Meta 的音频可以点“生成配置”，结果会在表格里更新。")
+            ]
+        ),
+        AppHelpTopic(
             id: "tables",
             title: "浏览配置表",
             icon: "tablecells",

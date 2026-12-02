@@ -1,5 +1,7 @@
 # 表格工具
 
+1.9.0：新增音频工作区。可以筛选音乐与音效、逐行试听、选文件或拖入音频，写入当前项目并生成 AudioConfig。表格粘贴支持外部表格复制的多列范围。新增本地 MCP 服务。
+
 1.8.31：每次进入多语言页签时自动重新读取当前项目的多语言列表，并更新游戏/框架语言表选项；保留当前语言表选择和未保存草稿，继续检查外部修改冲突。
 
 1.8.30：修复“安装并重启”下载完成后仍停留在旧版本的问题；安装就绪后先关闭更新面板，再自动退出旧进程并启动新版。
@@ -104,10 +106,46 @@
 | 配置表工作区 | 表名/路径与单元格搜索、收藏、预览、编辑、保存、撤销/重做 | 在一个界面查看和修改配置表 |
 | 多表工作区 | 多表并排、多个标签、同名表并存、表间复制粘贴 | 对照不同项目或不同版本的表格 |
 | 多语言工具 | `TbLanguage` / `TbFrameLanguage` 切换、缺失翻译、批量翻译、一致性检查、保存并导表 | 集中处理多项目语言表 |
+| 音频工作区 | 按项目浏览、试听与进度定位、音乐／音效筛选、批量导入和生成 AudioConfig | 在表格工具内处理 Unity 音频资源 |
 | 表格对比 | 文件夹递归比较、Git 历史比较、完整表格展示、差异着色、检查进度、报告导出 | 上线前确认新旧配置差异 |
 | 导表日志 | 调用工程配置目录中的 `gen.sh`、实时输出、错误展示、复制日志 | 不打开 Unity 完成导表并定位错误 |
 
 ## 日常使用
+
+### 音频工作区
+
+选择顶部项目后打开「音频」。点击每行的播放按钮试听，底栏可以暂停、停止、拖动进度和调整音量。OGG 默认归为音乐，WAV 默认归为音效。位于 `bgm` 或有明确 BGM、MUS、Music 前缀的音频归为音乐。
+
+点「导入音频」或把文件拖到音频工作区任意位置，可以一次添加多个 WAV、OGG（Vorbis）、MP3 或 AIFF。导入清单允许单独或批量更改目录。音乐默认放在项目的 `bgm` 子目录，其他文件默认放在 `Assets/ArtRes/Audio`。工具从项目的 `SoundConfigPath` 读取配置目录，同时写入源文件、Unity Meta 和 AudioConfig。同名资源会保留，详情列出失败原因。音频已有 Unity Meta 时，可在表格行上单独补生成配置。
+
+当前支持使用 CFrameWork 的 Unity 项目结构。OGG 试听集成了 [stb_vorbis](https://github.com/nothings/stb/blob/f0569113c93ad095470c54bf34a17b36646bbbb5/stb_vorbis.c)。
+
+### MCP 接入
+
+支持本机标准输入输出（stdio）的 MCP 客户端可直接启动应用包内的程序。命令使用实际放置应用的位置，`--project-root` 填表格工具使用的项目目录。
+
+```sh
+codex mcp add dect -- '/Applications/表格工具.app/Contents/MacOS/OneClickTableExport' \
+  --mcp --project-root '/Users/你的用户名/Project'
+```
+
+也可以在 MCP 客户端的 `mcpServers` 配置中填写同一组参数。
+
+```json
+{
+  "mcpServers": {
+    "dect": {
+      "command": "/Applications/表格工具.app/Contents/MacOS/OneClickTableExport",
+      "args": ["--mcp", "--project-root", "/Users/你的用户名/Project"]
+    }
+  }
+}
+```
+
+- 从 `list_projects` 获取 `project_id`。用 `list_workbooks` 获取表路径，`read_worksheet` 读取指定范围。写入用 `write_worksheet` 并带上刚读取的 `revision`。`export_tables` 执行该项目的普通或框架导表入口。
+- 用 `list_audio` 查音乐、音效、配置状态和导入目录。用 `read_audio` 获取时长，也可请求 2 MiB 内的原始音频。用 `import_audio` 导入音频并生成配置，或用 `generate_audio_config` 给已有音频补配置。
+- 项目目录内的源文件可直接导入。要从其他位置导入，在启动参数中加上 `--audio-inbox` 和对应的绝对目录。可指定多个目录。加上 `--read-only` 时仅提供查询工具。
+- MCP 读取的是磁盘文件。先在桌面应用保存未提交的表格修改，再让 Agent 读取或导表。
 
 ### 1. 选择项目根目录并切换工程
 
@@ -398,8 +436,8 @@ Project 根目录
 | 项目 | 值 |
 | --- | --- |
 | 应用名称 | 表格工具 |
-| 版本 | 1.8.31 |
-| Build | 20261020.31 |
+| 版本 | 1.9.0 |
+| Build | 20261202.1 |
 | Bundle ID | `io.centurygames.one-click-table-export` |
 | 最低 macOS | 14.0 |
 | 目标架构 | Apple Silicon / `arm64` |
@@ -432,6 +470,8 @@ dist/表格工具.app
 ```text
 --workspace-smoke <表路径...>
 --cell-editing-smoke
+--clipboard-smoke
+--audio-smoke [工程根目录...]
 --language-workbook-smoke <TbFrameLanguage源表路径...>
 --framework-export-smoke <工程根目录...>
 --comparison-smoke <xlsx路径>
@@ -445,7 +485,7 @@ dist/表格工具.app
 
 工作区测试覆盖单元格写回、特殊字符、换行、Tab、引号、非目标内容保留、ZIP 完整性、外部修改保护、撤销和草稿恢复。对比测试覆盖子目录、全工作表、精准单元格差异、相同文件、CSV 引号跨行、新增、删除、ID 对齐、公式变化和取消操作。
 
-如果需要手动编译 smoke test，可使用 `swiftc -D SMOKE_TEST` 编译 `Sources/*.swift`，再运行对应的入口参数。完整应用构建仍以 `./build-app.sh` 为准。
+手动编译 smoke test 时，先用 `xcrun clang -c Tools/VorbisPreview.c -o /tmp/DECT-VorbisPreview.o` 编译 OGG 解码，再用 `xcrun swiftc -parse-as-library -D SMOKE_TEST -import-objc-header Tools/VorbisPreview.h Sources/*.swift /tmp/DECT-VorbisPreview.o -o /tmp/DECT-smoke` 构建测试入口。完整应用构建仍以 `./build-app.sh` 为准。
 
 ## 常见问题
 

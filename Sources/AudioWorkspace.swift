@@ -1,0 +1,477 @@
+import AppKit
+import AVFoundation
+import Combine
+import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor
+final class AudioWorkspaceModel: ObservableObject {
+    @Published private(set) var layout: ProjectAudioLayout?
+    @Published private(set) var rows: [ProjectAudioRow] = []
+    @Published private(set) var isLoading = false
+    @Published private(set) var isWriting = false
+    @Published private(set) var loadError: String?
+    @Published var feedback: String?
+    @Published var failures: [String] = []
+    @Published private(set) var current: ProjectAudioRow?
+    @Published private(set) var isPreparing = false
+    @Published private(set) var isPlaying = false
+    @Published private(set) var duration = 0.0
+    @Published private(set) var position = 0.0
+    @Published var volume: Double = 0.8 { didSet { player?.volume = Float(volume) } }
+    @Published var pendingImports: [ProjectAudioImport] = []
+    @Published var showsImport = false
+
+    private var player: AVAudioPlayer?
+    private var loadID = UUID()
+    private var playbackID = UUID()
+
+    var canQueueImport: Bool { layout != nil && !isLoading && !isWriting && !showsImport }
+
+    func load(_ project: ExportProject?, reset: Bool = false) {
+        guard !isWriting else { return }
+        let id = UUID()
+        loadID = id
+        if reset {
+            stop()
+            feedback = nil
+            failures = []
+            pendingImports = []
+            showsImport = false
+            layout = nil
+            rows = []
+        }
+        isLoading = project != nil
+        loadError = nil
+        guard let project else { return }
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result {
+                    let layout = try ProjectAudio.resolve(project)
+                    return (layout, try ProjectAudio.catalog(layout))
+                }
+            }.value
+            guard loadID == id else { return }
+            isLoading = false
+            switch result {
+            case .success(let (newLayout, newRows)):
+                layout = newLayout
+                rows = newRows
+            case .failure(let error):
+                layout = nil
+                rows = []
+                loadError = error.localizedDescription
+            }
+        }
+    }
+
+    func chooseFiles() -> [URL] {
+        let panel = NSOpenPanel()
+        panel.title = "选择要导入的音频"
+        panel.prompt = "添加到导入列表"
+        panel.allowedContentTypes = ProjectAudio.extensions.sorted().compactMap { UTType(filenameExtension: $0) }
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        return panel.runModal() == .OK ? panel.urls : []
+    }
+
+    func queueImport(_ urls: [URL]) {
+        guard canQueueImport, let layout else { return }
+        var seen = Set<URL>()
+        let files = urls.filter(\.isFileURL).map(\.standardizedFileURL).filter { seen.insert($0).inserted }
+        pendingImports = files.map { ProjectAudioImport(source: $0, directory: layout.defaultDestination(for: $0)) }
+        showsImport = !pendingImports.isEmpty
+    }
+
+    func importFiles(_ requests: [ProjectAudioImport], project: ExportProject) {
+        guard !isLoading, !isWriting, let layout, !requests.isEmpty else { return }
+        isWriting = true
+        feedback = "正在导入 \(requests.count) 个音频…"
+        failures = []
+        Task {
+            let (count, errors) = await Task.detached(priority: .userInitiated) {
+                do {
+                    let results = try ProjectAudio.importClips(requests, into: layout)
+                    let errors = results.compactMap { item in
+                        item.error.map { "\(item.request.source.lastPathComponent)：\($0)" }
+                    }
+                    return (results.count - errors.count, errors)
+                } catch {
+                    return (0, ["读取项目音频失败：\(error.localizedDescription)"])
+                }
+            }.value
+            feedback = "已导入 \(count) 个音频并生成配置" + (errors.isEmpty ? "" : " · \(errors.count) 项未导入")
+            failures = errors
+            isWriting = false
+            load(project)
+        }
+    }
+
+    func generate(for row: ProjectAudioRow, project: ExportProject) {
+        guard !isLoading, !isWriting, let layout, let clip = row.clip else { return }
+        isWriting = true
+        failures = []
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try ProjectAudio.generateConfig(for: clip, in: layout) }
+            }.value
+            switch result {
+            case .success: feedback = "已生成 \(row.name).asset"
+            case .failure(let error):
+                feedback = "生成配置失败"
+                failures = [error.localizedDescription]
+            }
+            isWriting = false
+            load(project)
+        }
+    }
+
+    func toggle(_ row: ProjectAudioRow) {
+        guard let clip = row.clip, row.status != .notDownloaded else { return }
+        if current?.id == row.id {
+            if isPreparing { stop() }
+            else if let player {
+                if isPlaying { player.pause(); isPlaying = false }
+                else { start(player) }
+            }
+            return
+        }
+        stop()
+        let id = playbackID
+        current = row
+        isPreparing = true
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try AudioPreviewFile.prepare(clip) }
+            }.value
+            guard playbackID == id else { return }
+            isPreparing = false
+            do {
+                let player = try AudioPreviewFile.player(for: clip, preparedData: result.get())
+                self.player = player
+                player.volume = Float(volume)
+                duration = player.duration
+                start(player)
+            } catch {
+                stop()
+                feedback = "无法试听 \(row.name)"
+                failures = [error.localizedDescription]
+            }
+        }
+    }
+
+    private func start(_ player: AVAudioPlayer) {
+        if position >= duration { seek(0) }
+        isPlaying = player.play()
+        if !isPlaying {
+            feedback = "无法开始播放，请检查系统音频输出。"
+            failures = []
+        }
+    }
+
+    func stop() {
+        playbackID = UUID()
+        player?.stop()
+        player = nil
+        current = nil
+        isPreparing = false
+        isPlaying = false
+        position = 0
+        duration = 0
+    }
+
+    func seek(_ time: Double) {
+        player?.currentTime = time
+        position = time
+    }
+
+    func updatePlaybackPosition() {
+        guard isPlaying, let player else { return }
+        if player.isPlaying { position = player.currentTime }
+        else { position = duration; isPlaying = false }
+    }
+}
+
+struct AudioWorkspaceView: View {
+    let project: ExportProject?
+    @ObservedObject var model: AudioWorkspaceModel
+    @State private var search = ""
+    @State private var filter = AudioFilter.all
+    @State private var kind: AudioKind?
+    @State private var selection = Set<URL>()
+    @State private var showsFailures = false
+    private let playbackClock = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
+
+    private enum AudioFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case configured = "已配置"
+        case needsReview = "待处理"
+        var id: Self { self }
+    }
+
+    private var filteredRows: [ProjectAudioRow] {
+        model.rows.filter { row in
+            if let kind, audioKind(row) != kind { return false }
+            switch filter {
+            case .all: break
+            case .configured: guard row.status == .configured else { return false }
+            case .needsReview: guard row.status != .configured else { return false }
+            }
+            let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else { return true }
+            return row.name.localizedStandardContains(query) || row.key.localizedStandardContains(query)
+                || row.clip?.path.localizedStandardContains(query) == true
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            toolbar
+            Divider()
+            if project == nil {
+                ContentUnavailableView("选择项目", systemImage: "waveform", description: Text("从顶部切换到要试听或导入音频的项目。"))
+            } else if model.isLoading && model.layout == nil {
+                ProgressView("正在读取项目音频…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = model.loadError {
+                ContentUnavailableView("音频工作区不可用", systemImage: "exclamationmark.triangle", description: Text(error))
+            } else if let layout = model.layout {
+                audioTable(layout)
+            }
+            Divider()
+            transport
+        }
+        .task(id: project?.id) {
+            selection = []
+            filter = .all
+            kind = nil
+            search = ""
+            showsFailures = false
+            model.load(project, reset: true)
+        }
+        .onDisappear { model.stop() }
+        .onReceive(playbackClock) { _ in model.updatePlaybackPosition() }
+        .sheet(isPresented: $model.showsImport) {
+            if let project, let layout = model.layout {
+                AudioImportSheet(projectName: project.name, layout: layout, requests: $model.pendingImports, cancel: {
+                    model.showsImport = false
+                }, submit: {
+                    model.showsImport = false
+                    filter = .all
+                    kind = nil
+                    search = ""
+                    model.importFiles(model.pendingImports, project: project)
+                })
+            }
+        }
+        .sheet(isPresented: $showsFailures) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(model.feedback ?? "操作详情").font(.headline)
+                ScrollView {
+                    Text(model.failures.joined(separator: "\n")).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button("关闭") { showsFailures = false }.keyboardShortcut(.cancelAction)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }.padding(20).frame(width: 520, height: 280)
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 10) {
+            Label("音频库", systemImage: "waveform").font(.headline)
+            if model.layout != nil { Text("\(filteredRows.count) / \(model.rows.count) 项").foregroundStyle(.secondary).font(.caption) }
+            Picker("音频类型", selection: $kind) {
+                Text("全部").tag(nil as AudioKind?)
+                ForEach(AudioKind.allCases) { Text($0.rawValue).tag(Optional($0)) }
+            }.pickerStyle(.segmented).labelsHidden().frame(width: 220).disabled(model.layout == nil)
+            Spacer()
+            TextField("搜索音频名或路径", text: $search).textFieldStyle(.roundedBorder).frame(width: 220)
+                .disabled(model.layout == nil)
+            Picker("配置状态", selection: $filter) {
+                ForEach(AudioFilter.allCases) { Text($0.rawValue).tag($0) }
+            }.labelsHidden().frame(width: 100).disabled(model.layout == nil)
+            Button { model.load(project) } label: { Label("刷新", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
+                .disabled(project == nil || model.isLoading || model.isWriting).help("刷新音频列表")
+            Button { model.queueImport(model.chooseFiles()) } label: { Label("导入音频…", systemImage: "square.and.arrow.down") }
+                .buttonStyle(.borderedProminent).disabled(!model.canQueueImport)
+                .help("也可把音频拖到音频工作区任意位置")
+        }.padding(.horizontal, 18).padding(.vertical, 12)
+    }
+
+    private func audioTable(_ layout: ProjectAudioLayout) -> some View {
+        let rows = filteredRows
+        return Table(rows, selection: $selection) {
+            TableColumn("试听") { row in
+                if row.clip != nil && row.status != .notDownloaded { playButton(row) }
+            }.width(50)
+            TableColumn("音频名称") { row in
+                Text(row.name).fontWeight(model.current?.id == row.id ? .semibold : .regular)
+                    .help(row.key)
+            }.width(min: 175, ideal: 270)
+            TableColumn("格式") { row in
+                Text(row.clip?.pathExtension.uppercased() ?? "—").foregroundStyle(.secondary)
+            }.width(54)
+            TableColumn("类型") { row in
+                Text(audioKind(row).rawValue).foregroundStyle(.secondary)
+            }.width(48)
+            TableColumn("源文件路径") { row in
+                let path = row.clip.map(layout.relativePath) ?? "—"
+                Text(path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).help(path)
+            }.width(min: 230, ideal: 380)
+            TableColumn("AudioConfig") { row in
+                Text(row.status.rawValue).foregroundStyle(row.status == .configured ? Color.secondary : Color.orange)
+                    .help(row.config.map(layout.relativePath) ?? row.status.rawValue)
+            }.width(min: 110, ideal: 120)
+            TableColumn("操作") { row in
+                if let project, row.status == .unconfigured {
+                    Button("生成配置") { model.generate(for: row, project: project) }.buttonStyle(.link)
+                        .disabled(model.isLoading || model.isWriting)
+                } else if let url = row.clip ?? row.config {
+                    Button { reveal(url) } label: { Image(systemName: "folder") }.buttonStyle(.borderless).help("在 Finder 中显示")
+                }
+            }.width(76)
+        }
+        .contextMenu(forSelectionType: URL.self) { selected in
+            if let row = selectedRow(selected, in: rows) {
+                if let clip = row.clip { Button("显示源音频") { reveal(clip) } }
+                if let config = row.config { Button("显示 AudioConfig") { reveal(config) } }
+                Button("复制音频名") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(row.key, forType: .string)
+                }
+            }
+        } primaryAction: { selected in
+            if let row = selectedRow(selected, in: rows) { model.toggle(row) }
+        }
+        .overlay {
+            if rows.isEmpty {
+                ContentUnavailableView(search.isEmpty && filter == .all && kind == nil ? "还没有音频" : "没有匹配的音频",
+                                       systemImage: "waveform").allowsHitTesting(false)
+            }
+        }
+    }
+
+    private func audioKind(_ row: ProjectAudioRow) -> AudioKind {
+        AudioKind.of(row.clip ?? row.id, inside: model.layout)
+    }
+
+    private func selectedRow(_ selected: Set<URL>, in rows: [ProjectAudioRow]) -> ProjectAudioRow? {
+        guard selected.count == 1, let id = selected.first else { return nil }
+        return rows.first { $0.id == id }
+    }
+
+    private func playButton(_ row: ProjectAudioRow, withLabel: Bool = false) -> some View {
+        let active = model.current?.id == row.id
+        let preparing = active && model.isPreparing
+        let playing = active && model.isPlaying
+        let label = preparing ? "取消试听" : (playing ? "暂停" : "试听")
+        return Button { model.toggle(row) } label: {
+            Label(label, systemImage: preparing ? "xmark.circle" : (playing ? "pause.circle.fill" : "play.circle"))
+                .labelStyle(.iconOnly).font(.system(size: withLabel ? 22 : 17))
+                .foregroundStyle(active ? Color.accentColor : Color.primary)
+                .frame(width: 28, height: 24)
+        }.buttonStyle(.borderless).help(label).accessibilityLabel("\(label) \(row.name)")
+    }
+
+    private var transport: some View {
+        HStack(spacing: 12) {
+            if let row = model.current {
+                playButton(row, withLabel: true)
+                Button { model.stop() } label: { Image(systemName: "stop.fill") }
+                    .buttonStyle(.borderless).help("停止试听")
+                Text(row.name).font(.callout.weight(.medium)).lineLimit(1).frame(maxWidth: 230)
+                if model.isPreparing {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取音频…").foregroundStyle(.secondary)
+                    Spacer()
+                } else {
+                    Text(time(model.position)).monospacedDigit()
+                    Slider(value: Binding(get: { model.position }, set: model.seek), in: 0...max(0.01, model.duration))
+                        .accessibilityLabel("试听进度").frame(minWidth: 80)
+                    Text(time(model.duration)).monospacedDigit()
+                    Image(systemName: "speaker.wave.2")
+                    Slider(value: $model.volume, in: 0...1).accessibilityLabel("试听音量").frame(width: 84)
+                }
+            } else {
+                Label("选择一行开始试听", systemImage: "play.circle").foregroundStyle(.secondary)
+                Spacer()
+            }
+            if let feedback = model.feedback {
+                Text(feedback).lineLimit(1).foregroundStyle(.secondary).help(feedback)
+                if !model.failures.isEmpty {
+                    Button("查看详情") { showsFailures = true }.buttonStyle(.link)
+                }
+            }
+        }.font(.caption).padding(.horizontal, 18).frame(height: 49)
+    }
+
+    private func reveal(_ url: URL) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+
+    private func time(_ seconds: Double) -> String {
+        let value = Int(seconds)
+        return String(format: "%d:%02d", value / 60, value % 60)
+    }
+}
+
+private struct AudioImportSheet: View {
+    let projectName: String
+    let layout: ProjectAudioLayout
+    @Binding var requests: [ProjectAudioImport]
+    let cancel: () -> Void
+    let submit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            Text("导入到 \(projectName)").font(.title3.bold())
+            Text("AudioConfig：\(layout.relativePath(layout.configDirectory))").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Text("\(requests.count) 个文件").font(.callout.weight(.medium))
+                Spacer()
+                Menu("统一设置目录") {
+                    ForEach(layout.destinations, id: \.self) { directory in
+                        Button(directoryName(directory)) {
+                            requests = requests.map { ProjectAudioImport(source: $0.source, directory: directory) }
+                        }
+                    }
+                }.disabled(layout.destinations.count < 2)
+            }
+            List {
+                ForEach(requests) { request in
+                    HStack {
+                        Text(request.source.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                            .help(request.source.path)
+                        Spacer(minLength: 12)
+                        if ProjectAudio.extensions.contains(request.source.pathExtension.lowercased()) {
+                            Text(AudioKind.of(request.source).rawValue).font(.caption).foregroundStyle(.secondary)
+                            Picker("目标目录", selection: Binding(get: {
+                                requests.first { $0.source == request.source }?.directory ?? request.directory
+                            }, set: { directory in
+                                guard let index = requests.firstIndex(where: { $0.source == request.source }) else { return }
+                                requests[index] = ProjectAudioImport(source: request.source, directory: directory)
+                            })) {
+                                ForEach(layout.destinations, id: \.self) { Text(directoryName($0)).tag($0) }
+                            }.labelsHidden().frame(width: 200)
+                        } else {
+                            Text("格式不支持").foregroundStyle(.orange)
+                        }
+                        Button {
+                            requests.removeAll { $0.source == request.source }
+                        } label: { Image(systemName: "xmark.circle").foregroundStyle(.secondary) }
+                            .buttonStyle(.borderless).help("移除此文件")
+                    }
+                }
+            }.listStyle(.bordered(alternatesRowBackgrounds: true))
+            HStack {
+                Text("同名资源会保留，导入结果会列出原因。").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("取消", action: cancel).keyboardShortcut(.cancelAction)
+                Button("导入并生成配置", action: submit).keyboardShortcut(.defaultAction)
+                    .disabled(!requests.contains { ProjectAudio.extensions.contains($0.source.pathExtension.lowercased()) })
+            }
+        }.padding(20).frame(width: 700, height: 350)
+    }
+
+    private func directoryName(_ url: URL) -> String {
+        url.pathComponents.dropFirst(layout.sourceRoot.pathComponents.count - 1).joined(separator: "/")
+    }
+}

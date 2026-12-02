@@ -110,6 +110,23 @@ enum ProjectConfigurationResolver {
                configurationFileName: "luban_framework.conf")
     }
 
+    static func exportLayout(in project: ExportProject, kind: TableExportKind) -> LubanProjectLayout? {
+        if kind == .framework { return frameworkLayout(in: project) }
+        return LubanProjectLayout(configurationRootURL: project.configurationRootURL,
+                                  dataRootURL: project.dataRootURL, generatorURL: project.generatorURL,
+                                  lubanConfigURL: project.configurationRootURL.appendingPathComponent("luban.conf"))
+    }
+
+    static func exportProcess(for layout: LubanProjectLayout) -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = [layout.generatorURL.path]
+        process.currentDirectoryURL = layout.configurationRootURL
+        process.environment = ProcessInfo.processInfo.environment.merging(
+            dotnetEnvironmentOverrides(for: layout.generatorURL), uniquingKeysWith: { _, override in override })
+        return process
+    }
+
     static func hasFrameworkTables(in project: ExportProject) -> Bool {
         let config = project.configurationRootURL.appendingPathComponent("luban_framework.conf")
         if let directory = dataDirectory(from: config) {

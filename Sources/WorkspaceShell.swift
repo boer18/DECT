@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Dispatch
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum WorkspaceMenuAction: Equatable {
     case chooseScanRoot
@@ -483,6 +484,8 @@ struct WorkspaceRootView: View {
     @StateObject private var catalog = ProjectTableBrowserViewModel()
     @StateObject private var workspace = TableWorkspaceModel()
     @StateObject private var comparison = FolderComparisonModel()
+    @StateObject private var audio = AudioWorkspaceModel()
+    @State private var audioDropTargeted = false
     @AppStorage("workspaceSection") private var section = "tables"
     private let exportButtonHeight: CGFloat = 30
     var body: some View {
@@ -490,8 +493,9 @@ struct WorkspaceRootView: View {
             HStack(spacing: 14) {
                 Label("表格工具", systemImage: "square.grid.3x3.fill").font(.headline).foregroundStyle(.tint)
                 Picker("工作区", selection: $section) {
-                    Text("配置表").tag("tables"); Text("表格对比").tag("compare"); Text("多语言").tag("language"); Text("导表日志").tag("export")
-                }.pickerStyle(.segmented).frame(width: 390)
+                    Text("配置表").tag("tables"); Text("表格对比").tag("compare"); Text("多语言").tag("language")
+                    Text("音频").tag("audio"); Text("导表日志").tag("export")
+                }.pickerStyle(.segmented).frame(width: 465)
                 Spacer()
                 Menu {
                     Button("选择 Project 目录…") { exporter.chooseScanRoot() }
@@ -502,7 +506,7 @@ struct WorkspaceRootView: View {
                     Text("版本 \(AppUpdater.currentVersion)")
                     Button("版本与更新说明…") { updater.showsPanel = true; Task { await updater.check() } }
                     Button("检查更新…") { Task { await updater.check() } }
-                } label: { Image(systemName: "gearshape") }.help("工具设置").disabled(exporter.isExporting || language.isBusy)
+                } label: { Image(systemName: "gearshape") }.help("工具设置").disabled(exporter.isExporting || language.isBusy || audio.isWriting)
                 HStack(spacing: 8) {
                     Button { exportCurrent() } label: {
                         Label(exporter.isExporting ? "正在导表…" : "导表", systemImage: "play.fill")
@@ -551,10 +555,10 @@ struct WorkspaceRootView: View {
                         }
                     }
                 }
-                .disabled(exporter.isExporting || language.isBusy)
+                .disabled(exporter.isExporting || language.isBusy || audio.isWriting)
                 Button { exporter.showsProjectManagement = true } label: { Image(systemName: "slider.horizontal.3") }
                     .help("管理项目顺序与备注名")
-                    .disabled(exporter.projects.isEmpty || exporter.isExporting || language.isBusy)
+                    .disabled(exporter.projects.isEmpty || exporter.isExporting || language.isBusy || audio.isWriting)
                 if let project = exporter.selectedProject {
                     Button { NSWorkspace.shared.activateFileViewerSelecting([project.rootURL]) } label: { Image(systemName: "folder") }.help("打开当前项目")
                 }
@@ -573,6 +577,8 @@ struct WorkspaceRootView: View {
                 case "language":
                     LanguageBrowserView(projects: exporter.projects, preferredProjectID: exporter.selectedID,
                         exportAction: { runExport($0, kind: $1) }, model: language)
+                case "audio":
+                    AudioWorkspaceView(project: exporter.selectedProject, model: audio)
                 default: ExportLogWorkspace(model: exporter)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -587,6 +593,13 @@ struct WorkspaceRootView: View {
             }.padding(.horizontal, 18).padding(.vertical, 8)
         }
         .frame(minWidth: 1120, minHeight: 700)
+        .overlay {
+            if section == "audio", audioDropTargeted, audio.canQueueImport {
+                Rectangle().strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: section == "audio" && audio.canQueueImport ? [UTType.fileURL] : [],
+                isTargeted: $audioDropTargeted, perform: acceptAudioDrop)
         .background(WorkspaceCloseBehavior())
         .sheet(isPresented: $updater.showsPanel,
                onDismiss: { updater.updatePanelDidDismiss() }) {
@@ -605,19 +618,42 @@ struct WorkspaceRootView: View {
         }
         .task {
             exporter.start()
-            updater.mayRestart = { !workspace.hasPendingChanges && !workspace.isBusy && !exporter.isExporting && !language.isBusy && language.pendingChangeCount == 0 && !comparison.isRunning }
+            updater.mayRestart = { !workspace.hasPendingChanges && !workspace.isBusy && !exporter.isExporting && !language.isBusy && language.pendingChangeCount == 0 && !comparison.isRunning && !audio.isWriting }
             updater.start()
-            WorkspaceApplicationDelegate.hasUnsavedWork = { workspace.hasPendingChanges || workspace.isBusy || exporter.isExporting || language.isBusy || language.pendingChangeCount > 0 || comparison.isRunning || updater.busy }
+            WorkspaceApplicationDelegate.hasUnsavedWork = { workspace.hasPendingChanges || workspace.isBusy || exporter.isExporting || language.isBusy || language.pendingChangeCount > 0 || comparison.isRunning || audio.isWriting || updater.busy }
         }
     }
+
+    private func acceptAudioDrop(_ providers: [NSItemProvider]) -> Bool {
+        let fileType = UTType.fileURL.identifier
+        let files = providers.filter { $0.hasItemConformingToTypeIdentifier(fileType) }
+        guard section == "audio", audio.canQueueImport, !files.isEmpty else { return false }
+        let projectID = exporter.selectedID
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in files {
+                let url: URL? = await withCheckedContinuation { continuation in
+                    provider.loadItem(forTypeIdentifier: fileType, options: nil) { item, _ in
+                        let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                        continuation.resume(returning: url)
+                    }
+                }
+                if let url { urls.append(url) }
+            }
+            guard section == "audio", exporter.selectedID == projectID else { return }
+            audio.queueImport(urls)
+        }
+        return true
+    }
+
     private func handleMenuAction(_ action: WorkspaceMenuAction?) {
         guard let action else { return }
         menuRouter.pendingAction = nil
         switch action {
         case .chooseScanRoot:
-            exporter.chooseScanRoot()
+            if !audio.isWriting { exporter.chooseScanRoot() }
         case .rescanProjects:
-            exporter.scan()
+            if !audio.isWriting { exporter.scan() }
         case .manageProjects:
             if !exporter.projects.isEmpty { exporter.showsProjectManagement = true }
         case .translationSettings:

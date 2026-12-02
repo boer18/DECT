@@ -20,16 +20,22 @@ trap cleanup EXIT
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$ICONSET_DIR"
 
+/usr/bin/xcrun clang -target arm64-apple-macos14.0 -O2 -Wno-tautological-compare \
+  -c "$SCRIPT_DIR/Tools/VorbisPreview.c" -o "$RENDER_DIR/VorbisPreview.o"
+
 /usr/bin/xcrun swiftc \
   -target arm64-apple-macos14.0 \
   -parse-as-library \
   -O \
   -framework AppKit \
   -framework SwiftUI \
+  -import-objc-header "$SCRIPT_DIR/Tools/VorbisPreview.h" \
   "$SCRIPT_DIR"/Sources/*.swift \
+  "$RENDER_DIR/VorbisPreview.o" \
   -o "$MACOS_DIR/OneClickTableExport"
 
 /bin/cp "$SCRIPT_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
+/bin/cp "$SCRIPT_DIR/Vendor/stb_vorbis.LICENSE" "$RESOURCES_DIR/stb_vorbis.LICENSE"
 /usr/bin/xcrun swift "$SCRIPT_DIR/Tools/render-icon.swift" "$RENDERED_ICON"
 /bin/cp "$RENDERED_ICON" "$RESOURCES_DIR/AppIcon.png"
 /usr/bin/sips -z 16 16 "$RENDERED_ICON" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
