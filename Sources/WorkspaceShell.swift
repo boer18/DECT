@@ -516,7 +516,8 @@ struct WorkspaceRootView: View {
                     Text("版本 \(AppUpdater.currentVersion)")
                     Button("版本与更新说明…") { updater.showsPanel = true; Task { await updater.check() } }
                     Button("检查更新…") { Task { await updater.check() } }
-                } label: { Image(systemName: "gearshape") }.help("工具设置").disabled(exporter.isExporting || language.isBusy || audio.isWriting)
+                } label: { Label("工具设置", systemImage: "gearshape").labelStyle(.iconOnly) }
+                    .menuIndicator(.hidden).fixedSize().help("工具设置").disabled(projectActionsDisabled)
                 HStack(spacing: 8) {
                     Button { exportCurrent() } label: {
                         Label(exporter.isExporting ? "正在导表…" : "导表", systemImage: "play.fill")
@@ -537,11 +538,8 @@ struct WorkspaceRootView: View {
                     }
                 }
             }.frame(height: 32).padding(.horizontal, 18).padding(.vertical, 12)
-            HStack(spacing: 0) {
-                localProjectBar.frame(maxWidth: .infinity)
-                Divider().frame(height: 26).padding(.horizontal, 12)
-                cloudProjectBar.frame(maxWidth: .infinity)
-            }.padding(.horizontal, 18).padding(.bottom, 10)
+            WorkspaceProjectSplit(local: localProjectBar, cloud: cloudProjectBar)
+                .padding(.horizontal, 18).padding(.bottom, 10)
             Divider()
             Group {
                 if cloud.selectedProject != nil {
@@ -604,45 +602,52 @@ struct WorkspaceRootView: View {
         }
     }
 
+    private var projectActionsDisabled: Bool { exporter.isExporting || language.isBusy || audio.isWriting }
+
     private var localProjectBar: some View {
-            HStack(spacing: 8) {
-                Text("本地项目").font(.caption).foregroundStyle(.secondary).fixedSize()
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 0) {
-                        ForEach(exporter.projects) { project in
-                            let selected = cloud.selectedProject == nil && project.id == exporter.selectedID
-                            Button { cloud.deselect(); exporter.selectedID = project.id } label: {
-                                HStack(spacing: 6) {
-                                    Circle().fill(selected ? Color.accentColor : Color.secondary.opacity(0.4)).frame(width: 6, height: 6)
-                                    Text(project.name).font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                        .lineLimit(1)
-                                }.padding(.horizontal, 14).padding(.vertical, 10)
-                                    .frame(minWidth: 92, minHeight: 40)
-                                    .background(selected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
-                                    // The visual gap belongs to the button, so
-                                    // adjacent tabs have continuous hit areas.
-                                    .padding(.horizontal, 4).padding(.vertical, 2)
-                                    .contentShape(Rectangle())
-                            }.buttonStyle(.plain).help("\(project.originalName)\n\(project.rootURL.path)")
-                                .contextMenu {
-                                    Button("设置备注名 / 管理项目…") { exporter.showsProjectManagement = true }
-                                    Divider()
-                                    Button("向前移动") { exporter.moveProject(project.id, by: -1) }
-                                        .disabled(exporter.projects.first?.id == project.id)
-                                    Button("向后移动") { exporter.moveProject(project.id, by: 1) }
-                                        .disabled(exporter.projects.last?.id == project.id)
-                                }
-                        }
+        let selection = cloud.selectedProject == nil ? exporter.selectedProject?.id : nil
+        let repeatedNames = Dictionary(grouping: exporter.projects, by: \.name).filter { $0.value.count > 1 }
+        return HStack(spacing: 7) {
+            Text("本地项目").font(.caption).foregroundStyle(.secondary).fixedSize()
+            if exporter.projects.isEmpty {
+                Text("暂无本地项目").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                WorkspaceProjectTabs(selection: selection) {
+                    ForEach(exporter.projects) { project in
+                        let selected = project.id == selection
+                        Button { selectLocalProject(project) } label: {
+                            WorkspaceProjectTab(name: project.name, selected: selected) {
+                                Circle().fill(selected ? Color.accentColor : Color.secondary.opacity(0.4)).frame(width: 6, height: 6)
+                            }
+                        }.buttonStyle(.plain).help("\(project.originalName)\n\(project.rootURL.path)")
+                            .contextMenu {
+                                Button("设置备注名 / 管理项目…") { exporter.showsProjectManagement = true }
+                                Divider()
+                                Button("向前移动") { exporter.moveProject(project.id, by: -1) }
+                                    .disabled(exporter.projects.first?.id == project.id)
+                                Button("向后移动") { exporter.moveProject(project.id, by: 1) }
+                                    .disabled(exporter.projects.last?.id == project.id)
+                            }.id(project.id)
                     }
-                }
-                .disabled(exporter.isExporting || language.isBusy || audio.isWriting)
-                Button { exporter.showsProjectManagement = true } label: { Image(systemName: "slider.horizontal.3") }
-                    .help("管理项目顺序与备注名")
-                    .disabled(exporter.projects.isEmpty || exporter.isExporting || language.isBusy || audio.isWriting)
-                if cloud.selectedProject == nil, let project = exporter.selectedProject {
-                    Button { NSWorkspace.shared.activateFileViewerSelecting([project.rootURL]) } label: { Image(systemName: "folder") }.help("打开当前项目")
-                }
+                }.disabled(projectActionsDisabled)
             }
+            Menu {
+                ForEach(exporter.projects) { project in
+                    let name = repeatedNames[project.name] == nil ? project.name : "\(project.name) · \(project.displayPath)"
+                    projectMenuButton(name, selected: project.id == selection) { selectLocalProject(project) }
+                }
+            } label: { Label("切换本地项目", systemImage: "list.bullet").labelStyle(.iconOnly) }
+                .menuIndicator(.hidden).fixedSize().help("查看全部本地项目")
+                .disabled(exporter.projects.isEmpty || projectActionsDisabled)
+            Button { exporter.showsProjectManagement = true } label: { Label("管理项目", systemImage: "slider.horizontal.3").labelStyle(.iconOnly) }
+                .help("管理项目顺序与备注名").disabled(exporter.projects.isEmpty || projectActionsDisabled)
+            if cloud.selectedProject == nil, let project = exporter.selectedProject {
+                Button { NSWorkspace.shared.activateFileViewerSelecting([project.rootURL]) } label: {
+                    Label("打开当前项目", systemImage: "folder").labelStyle(.iconOnly)
+                }.help("打开当前项目")
+            }
+        }
     }
 
     private var cloudProjectBar: some View {
@@ -657,32 +662,34 @@ struct WorkspaceRootView: View {
                 if cloud.projects.isEmpty {
                     Text(cloud.scanStatus ?? "暂无云端项目")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .help(cloud.scanStatus ?? "")
-                    Spacer()
                 } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 3) {
-                            ForEach(cloud.projects) { project in
-                                let selected = cloud.selectedProject?.id == project.id
-                                Button {
-                                    if !["tables", "compare", "audio"].contains(section) { section = "tables" }
-                                    if !selected { cloud.select(project) }
-                                } label: {
-                                    Label(project.name, systemImage: selected ? "cloud.fill" : "cloud")
-                                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                        .lineLimit(1).padding(.horizontal, 12).frame(height: 40)
-                                        .background(selected ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                                        .contentShape(Rectangle())
-                                }.buttonStyle(.plain).help(project.pathWithNamespace)
-                            }
+                    WorkspaceProjectTabs(selection: cloud.selectedProject?.id) {
+                        ForEach(cloud.projects) { project in
+                            let selected = cloud.selectedProject?.id == project.id
+                            Button { selectCloudProject(project) } label: {
+                                WorkspaceProjectTab(name: project.name, selected: selected) {
+                                    Image(systemName: selected ? "cloud.fill" : "cloud")
+                                }
+                            }.buttonStyle(.plain).help(project.pathWithNamespace).id(project.id)
                         }
-                    }.disabled(exporter.isExporting || language.isBusy || audio.isWriting)
+                    }.disabled(projectActionsDisabled)
                 }
                 if cloud.scanning { ProgressView().controlSize(.small).help(cloud.scanStatus ?? "") }
-                if cloud.nextPage != nil {
-                    Button { cloud.loadMore() } label: { Label("加载更多项目", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
-                        .disabled(cloud.scanning).help("加载下一页云端仓库")
-                }
+                Menu {
+                    ForEach(cloud.projects) { project in
+                        projectMenuButton(project.pathWithNamespace, selected: cloud.selectedProject?.id == project.id) {
+                            selectCloudProject(project)
+                        }.disabled(projectActionsDisabled)
+                    }
+                    if cloud.nextPage != nil {
+                        if !cloud.projects.isEmpty { Divider() }
+                        Button("加载更多项目") { cloud.loadMore() }.disabled(cloud.scanning)
+                    }
+                } label: { Label("切换云端项目", systemImage: "list.bullet").labelStyle(.iconOnly) }
+                    .menuIndicator(.hidden).fixedSize().help("查看已加载的云端项目和更多项目")
+                    .disabled(cloud.projects.isEmpty && cloud.nextPage == nil)
                 Button { cloud.showsProjectSearch = true } label: {
                     Label("搜索云端项目", systemImage: "magnifyingglass").labelStyle(.iconOnly)
                 }.help(cloud.search.isEmpty ? "按名称搜索云端项目" : "当前搜索 · \(cloud.search)")
@@ -695,8 +702,26 @@ struct WorkspaceRootView: View {
                     if cloud.nextPage != nil { Button("加载更多项目") { cloud.loadMore() }.disabled(cloud.scanning) }
                     Button("更换访问令牌…") { cloud.showsLogin = true }
                     Button("退出登录") { Task { await cloud.signOut() } }
-                } label: { Image(systemName: "person.crop.circle") }.help("GitLab 账户")
+                } label: { Label("GitLab 账户", systemImage: "person.crop.circle").labelStyle(.iconOnly) }
+                    .menuIndicator(.hidden).fixedSize().help("GitLab 账户")
             }
+        }
+    }
+
+    private func selectLocalProject(_ project: ExportProject) {
+        cloud.deselect()
+        exporter.selectedID = project.id
+    }
+
+    private func selectCloudProject(_ project: GitLabRepository) {
+        if !WorkspaceSectionPicker.cloudSections.contains(section) { section = "tables" }
+        if cloud.selectedProject?.id != project.id { cloud.select(project) }
+    }
+
+    private func projectMenuButton(_ name: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if selected { Label(name, systemImage: "checkmark") }
+            else { Text(name) }
         }
     }
 
@@ -776,6 +801,115 @@ struct WorkspaceRootView: View {
             language.savePendingChanges(afterSave: finish)
         }
         else { finish() }
+    }
+}
+
+struct WorkspaceProjectSplitLayout {
+    static let preferenceKey = "workspaceProjectSplitFraction"
+    static let defaultFraction = 0.5
+    static let handleWidth: CGFloat = 20
+
+    let paneSpace: CGFloat
+
+    init(width: CGFloat) { paneSpace = max(0, width - Self.handleWidth) }
+
+    func localWidth(for fraction: Double, offset: CGFloat = 0) -> CGFloat {
+        let start = boundedWidth(paneSpace * (fraction.isFinite ? fraction : Self.defaultFraction))
+        return boundedWidth(start + offset)
+    }
+
+    func fraction(forLocalWidth width: CGFloat) -> Double {
+        guard paneSpace > 0 else { return Self.defaultFraction }
+        return Double(boundedWidth(width) / paneSpace)
+    }
+
+    private func boundedWidth(_ width: CGFloat) -> CGFloat {
+        let minimum = min(240, paneSpace * 0.4)
+        return min(max(width, minimum), paneSpace - minimum)
+    }
+}
+
+private struct WorkspaceProjectSplit<Local: View, Cloud: View>: View {
+    let local: Local
+    let cloud: Cloud
+    @AppStorage(WorkspaceProjectSplitLayout.preferenceKey) private var fraction = WorkspaceProjectSplitLayout.defaultFraction
+    @GestureState private var dragOffset: CGFloat?
+    @State private var hovering = false
+
+    var body: some View {
+        GeometryReader { geometry in
+            let layout = WorkspaceProjectSplitLayout(width: geometry.size.width)
+            let start = layout.localWidth(for: fraction)
+            let localWidth = layout.localWidth(for: fraction, offset: dragOffset ?? 0)
+            HStack(spacing: 0) {
+                local.frame(width: localWidth, alignment: .leading).clipped()
+                handle(layout, start: start)
+                cloud.frame(width: layout.paneSpace - localWidth, alignment: .leading).clipped()
+            }.frame(maxHeight: .infinity)
+        }.frame(height: 44)
+    }
+
+    private func handle(_ layout: WorkspaceProjectSplitLayout, start: CGFloat) -> some View {
+        let active = hovering || dragOffset != nil
+        return Capsule()
+            .fill(active ? Color.accentColor : Color.secondary.opacity(0.42))
+            .frame(width: 3, height: 25)
+            .frame(width: WorkspaceProjectSplitLayout.handleWidth, height: 38)
+            .background(active ? Color.accentColor.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .updating($dragOffset) { value, offset, _ in offset = value.translation.width }
+                .onEnded { value in fraction = layout.fraction(forLocalWidth: start + value.translation.width) })
+            .onTapGesture(count: 2) { fraction = WorkspaceProjectSplitLayout.defaultFraction }
+            .onHover { isOver in
+                hovering = isOver
+                (isOver ? NSCursor.resizeLeftRight : NSCursor.arrow).set()
+            }
+            .onDisappear { if hovering { NSCursor.arrow.set() } }
+            .help("拖动调整两栏宽度，双击恢复等宽")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("本地项目与云端项目分隔条")
+            .accessibilityValue("本地项目占 \(Int((layout.fraction(forLocalWidth: start) * 100).rounded()))%")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: fraction = layout.fraction(forLocalWidth: start + 32)
+                case .decrement: fraction = layout.fraction(forLocalWidth: start - 32)
+                @unknown default: break
+                }
+            }
+    }
+}
+
+private struct WorkspaceProjectTabs<ID: Hashable, Tabs: View>: View {
+    let selection: ID?
+    @ViewBuilder let tabs: () -> Tabs
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 3, content: tabs)
+            }
+            .scrollIndicators(.visible, axes: .horizontal)
+            .onChange(of: selection, initial: true) { _, selected in
+                if let selected { proxy.scrollTo(selected) }
+            }
+        }
+    }
+}
+
+private struct WorkspaceProjectTab<Icon: View>: View {
+    let name: String
+    let selected: Bool
+    @ViewBuilder let icon: () -> Icon
+
+    var body: some View {
+        HStack(spacing: 5) {
+            icon()
+            Text(name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 155)
+        }.font(.system(size: 12, weight: selected ? .semibold : .regular))
+            .padding(.horizontal, 9).frame(height: 34)
+            .background(selected ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
     }
 }
 
