@@ -4,10 +4,29 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum AudioImportSource: Sendable {
+    case currentProject
+    case otherProject(ProjectAudioLayout)
+    case cloud(kinds: [URL: AudioKind], load: @Sendable (URL) async throws -> URL)
+
+    var updatesCurrentProject: Bool {
+        if case .currentProject = self { return true }
+        return false
+    }
+
+    func kind(for file: URL) -> AudioKind {
+        switch self {
+        case .currentProject: return .of(file)
+        case .otherProject(let layout): return .of(file, inside: layout)
+        case .cloud(let kinds, _): return kinds[file] ?? .of(file)
+        }
+    }
+}
+
 struct AudioImportTarget: Identifiable {
     let project: ExportProject
     let layout: ProjectAudioLayout
-    var sourceLayout: ProjectAudioLayout? = nil
+    var source: AudioImportSource = .currentProject
     var unavailableCount = 0
 
     var id: ExportProject.ID { project.id }
@@ -39,7 +58,8 @@ final class AudioWorkspaceModel: ObservableObject {
     private var importResolutionID = UUID()
     var previewLoader: (@Sendable (URL) async throws -> URL)?
 
-    var canQueueImport: Bool { layout != nil && !isLoading && !isWriting && !isResolvingImport && importTarget == nil }
+    var canQueueImport: Bool { layout != nil && canQueueProjectImport }
+    var canQueueProjectImport: Bool { !isLoading && !isWriting && !isResolvingImport && importTarget == nil }
 
     func load(_ project: ExportProject?, reset: Bool = false) {
         guard !isWriting else { return }
@@ -95,7 +115,19 @@ final class AudioWorkspaceModel: ObservableObject {
     func queueProjectImport(_ selectedRows: [ProjectAudioRow], to project: ExportProject) {
         guard canQueueImport, let sourceLayout = layout else { return }
         let clips = selectedRows.compactMap(\.playableClip)
-        guard !clips.isEmpty else { return }
+        resolveImport(clips, to: project, source: .otherProject(sourceLayout),
+                      unavailableCount: selectedRows.count - clips.count)
+    }
+
+    func queueCloudImport(_ clips: [(url: URL, kind: AudioKind)], to project: ExportProject,
+                          load: @escaping @Sendable (URL) async throws -> URL) {
+        let kinds = Dictionary(clips.map { ($0.url.standardizedFileURL, $0.kind) }, uniquingKeysWith: { first, _ in first })
+        resolveImport(clips.map(\.url), to: project, source: .cloud(kinds: kinds, load: load))
+    }
+
+    private func resolveImport(_ clips: [URL], to project: ExportProject,
+                               source: AudioImportSource, unavailableCount: Int = 0) {
+        guard canQueueProjectImport, !clips.isEmpty else { return }
         let id = UUID()
         importResolutionID = id
         isResolvingImport = true
@@ -108,13 +140,14 @@ final class AudioWorkspaceModel: ObservableObject {
             guard importResolutionID == id else { return }
             isResolvingImport = false
             switch result {
-            case .success(let targetLayout) where targetLayout.unityRoot.path != sourceLayout.unityRoot.path:
+            case .success(let targetLayout):
+                if case .otherProject(let sourceLayout) = source, targetLayout.unityRoot.path == sourceLayout.unityRoot.path {
+                    feedback = "\(project.name) 与当前项目使用同一个 Unity 工程"
+                    return
+                }
                 feedback = nil
                 prepareImports(clips, target: AudioImportTarget(project: project, layout: targetLayout,
-                                                               sourceLayout: sourceLayout,
-                                                               unavailableCount: selectedRows.count - clips.count))
-            case .success:
-                feedback = "\(project.name) 与当前项目使用同一个 Unity 工程"
+                                                               source: source, unavailableCount: unavailableCount))
             case .failure(let error):
                 feedback = "无法导入到 \(project.name)"
                 failures = [error.localizedDescription]
@@ -135,7 +168,7 @@ final class AudioWorkspaceModel: ObservableObject {
         let files = urls.filter(\.isFileURL).map(\.standardizedFileURL).filter { seen.insert($0).inserted }
         guard !files.isEmpty else { return }
         pendingImports = files.map {
-            ProjectAudioImport(source: $0, directory: target.layout.defaultDestination(for: $0, sourceLayout: target.sourceLayout))
+            ProjectAudioImport(source: $0, directory: target.layout.defaultDestination(for: target.source.kind(for: $0)))
         }
         importTarget = target
     }
@@ -144,25 +177,46 @@ final class AudioWorkspaceModel: ObservableObject {
         guard !isLoading, !isWriting, !requests.isEmpty else { return }
         isWriting = true
         let layout = target.layout
-        let suffix = target.sourceLayout == nil ? "" : "到 \(target.project.name)"
-        feedback = "正在导入 \(requests.count) 个音频\(suffix)…"
+        let source = target.source
+        let suffix = source.updatesCurrentProject ? "" : "到 \(target.project.name)"
+        let action: String
+        if case .cloud = source { action = "下载并导入" } else { action = "导入" }
+        feedback = "正在\(action) \(requests.count) 个音频\(suffix)…"
         failures = []
         Task {
             let (count, errors) = await Task.detached(priority: .userInitiated) {
+                var localRequests = requests
+                var downloadErrors: [String] = []
+                if case .cloud(_, let load) = source {
+                    localRequests = []
+                    for request in requests {
+                        do {
+                            let file = try await load(request.source)
+                            localRequests.append(ProjectAudioImport(source: file, directory: request.directory))
+                        } catch {
+                            downloadErrors.append("\(request.source.lastPathComponent)：\(error.localizedDescription)")
+                        }
+                    }
+                }
+                guard !localRequests.isEmpty else { return (0, downloadErrors) }
                 do {
-                    let results = try ProjectAudio.importClips(requests, into: layout)
+                    let results = try ProjectAudio.importClips(localRequests, into: layout)
                     let errors = results.compactMap { item in
                         item.error.map { "\(item.request.source.lastPathComponent)：\($0)" }
                     }
-                    return (results.count - errors.count, errors)
+                    return (results.count - errors.count, downloadErrors + errors)
                 } catch {
-                    return (0, ["读取项目音频失败：\(error.localizedDescription)"])
+                    return (0, downloadErrors + ["读取项目音频失败：\(error.localizedDescription)"])
                 }
             }.value
-            feedback = "已导入 \(count) 个音频\(suffix)并生成配置" + (errors.isEmpty ? "" : " · \(errors.count) 项未导入")
+            if count == 0 {
+                feedback = "音频导入失败\(source.updatesCurrentProject ? "" : " · \(target.project.name)")"
+            } else {
+                feedback = "已导入 \(count) 个音频\(suffix)并生成配置" + (count == requests.count ? "" : " · \(requests.count - count) 项未导入")
+            }
             failures = errors
             isWriting = false
-            if target.sourceLayout == nil { load(target.project) }
+            if source.updatesCurrentProject { load(target.project) }
         }
     }
 
@@ -332,7 +386,7 @@ struct AudioWorkspaceView: View {
             AudioImportSheet(target: target, requests: $model.pendingImports, cancel: model.cancelImport, submit: {
                 let requests = model.pendingImports
                 model.cancelImport()
-                if target.sourceLayout == nil {
+                if target.source.updatesCurrentProject {
                     filter = .all
                     kind = nil
                     search = ""
@@ -341,15 +395,7 @@ struct AudioWorkspaceView: View {
             })
         }
         .sheet(isPresented: $showsFailures) {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(model.feedback ?? "操作详情").font(.headline)
-                ScrollView {
-                    Text(model.failures.joined(separator: "\n")).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Button("关闭") { showsFailures = false }.keyboardShortcut(.cancelAction)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }.padding(20).frame(width: 520, height: 280)
+            AudioOperationDetails(feedback: model.feedback, failures: model.failures) { showsFailures = false }
         }
     }
 
@@ -564,7 +610,25 @@ struct AudioPreviewArrowKeys: NSViewRepresentable {
     }
 }
 
-private struct AudioImportSheet: View {
+struct AudioOperationDetails: View {
+    let feedback: String?
+    let failures: [String]
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(feedback ?? "操作详情").font(.headline)
+            ScrollView {
+                Text(failures.joined(separator: "\n")).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Button("关闭", action: close).keyboardShortcut(.cancelAction)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }.padding(20).frame(width: 520, height: 280)
+    }
+}
+
+struct AudioImportSheet: View {
     let target: AudioImportTarget
     @Binding var requests: [ProjectAudioImport]
     let cancel: () -> Void
@@ -597,7 +661,7 @@ private struct AudioImportSheet: View {
                             .help(request.source.path)
                         Spacer(minLength: 12)
                         if ProjectAudio.extensions.contains(request.source.pathExtension.lowercased()) {
-                            Text(AudioKind.of(request.source, inside: target.sourceLayout).rawValue)
+                            Text(target.source.kind(for: request.source).rawValue)
                                 .font(.caption).foregroundStyle(.secondary)
                             Picker("目标目录", selection: Binding(get: {
                                 requests.first { $0.source == request.source }?.directory ?? request.directory

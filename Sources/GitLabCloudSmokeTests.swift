@@ -12,7 +12,7 @@ enum GitLabCloudSmokeTests {
         while outcome == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
         guard let outcome else { throw WorkspaceError(message: "GitLab 模拟接口验证超时。") }
         try outcome.get()
-        print("GitLab 回归通过：本地地址去重、按需翻页、轻量项目验证、配置表和 LFS 音频、分支对比、跨会话缓存和退出清理")
+        print("GitLab 回归通过：本地地址去重、按需翻页、轻量项目验证、配置表和 LFS 音频、批量导入到本地、分支对比、跨会话缓存和退出清理")
     }
 
     private static func exercise() async throws {
@@ -55,9 +55,11 @@ enum GitLabCloudSmokeTests {
         try require(main.structure.unityPath == "trunk/Game" && main.structure.dataPath == "trunk/Shared Tables",
                     "嵌套 Unity 或 Luban 的相对 dataDir 解析错误")
         let audio = try await client.audio(main)
-        try require(audio.map(\.name) == ["测试 音乐.wav"], "音频格式筛选或中文路径错误")
-        let music = try await client.file(audio[0], in: main)
+        try require(Set(audio.map(\.name)) == ["测试 音乐.wav", "tap.wav", "unavailable.wav"], "音频格式筛选或中文路径错误")
+        guard let musicEntry = audio.first(where: { $0.name == "测试 音乐.wav" }) else { throw WorkspaceError(message: "缺少音乐样本") }
+        let music = try await client.file(musicEntry, in: main)
         try require((try? AudioPreviewFile.duration(music)) == 0.1, "LFS 音频未按原文件下载")
+        try await exerciseAudioImport(audio, client: client, snapshot: main, cachedMusic: music)
         let old = try await client.tableFiles(main)
         let new = try await client.tableFiles(release)
         let key = "子目录/配置 表.csv"
@@ -76,7 +78,7 @@ enum GitLabCloudSmokeTests {
         let resumed = try await reopened.snapshot(repos[0], branch: authorized)
         let restoredTables = try await reopened.tables(resumed)
         let restoredAudio = try await reopened.audio(resumed)
-        let restoredFile = try await reopened.file(audio[0], in: resumed)
+        let restoredFile = try await reopened.file(musicEntry, in: resumed)
         try require(CloudFixtureProtocol.requests.count == 1 && restoredTables.count == 1 && restoredAudio == audio && restoredFile == music,
                     "同一提交打开时重复下载项目结构、表格目录或音频")
         await reopened.close()
@@ -89,6 +91,84 @@ enum GitLabCloudSmokeTests {
             try require(error.status == 401, "没有识别过期令牌")
         }
         await rejected.close()
+    }
+
+    @MainActor private static func exerciseAudioImport(_ entries: [GitLabTreeEntry], client: GitLabReadSession,
+                                                       snapshot: GitLabProjectSnapshot, cachedMusic: URL) async throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("DECT-CloudAudioImport-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: root) }
+        let config = "Assets/BundleRes/Sounds"
+        let script = "Assets/Scripts/CFrameWork/Runtime/Tools_UnityComp/SoundManager/AudioConfig.cs"
+        for path in ["Assets/ArtRes/Audio/bgm", config] {
+            try manager.createDirectory(at: root.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        let text = [
+            "ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 2022.3.62f2",
+            "Assets/Scripts/CFrameWork/Runtime/Tools_Z/AppPathDefine.cs": "public static readonly string SoundConfigPath = \"\(config)\";",
+            script: "class AudioConfig : ScriptableObject { public AudioClip clip; }",
+            script + ".meta": "fileFormatVersion: 2\nguid: be41315fcebe84e838319617b1297e6c\n"
+        ]
+        for (path, contents) in text {
+            let file = root.appendingPathComponent(path)
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: file)
+        }
+        let project = ExportProject(rootURL: root, configurationRootURL: root.appendingPathComponent("Config"),
+                                    dataRootURL: root.appendingPathComponent("Config/Datas"),
+                                    generatorURL: root.appendingPathComponent("Config/gen.sh"), displayPath: "Local")
+        let model = AudioWorkspaceModel()
+        var sourceEntries: [URL: GitLabTreeEntry] = [:]
+        var clips: [(url: URL, kind: AudioKind)] = []
+        for entry in entries {
+            let url = await client.cacheURL(for: entry, in: snapshot).standardizedFileURL
+            sourceEntries[url] = entry
+            clips.append((url: url, kind: url == cachedMusic.standardizedFileURL ? .music : .effect))
+        }
+        let originals = sourceEntries
+        let load: @Sendable (URL) async throws -> URL = { url in
+            guard let entry = originals[url] else { throw WorkspaceError(message: "缺少源文件") }
+            return try await client.file(entry, in: snapshot)
+        }
+        CloudFixtureProtocol.reset()
+        model.queueCloudImport(clips, to: project, load: load)
+        try await waitForAudioImport { !model.isResolvingImport }
+        guard let target = model.importTarget else { throw WorkspaceError(message: "云端导入未能打开本地目标：\(model.failures)") }
+        let requests = model.pendingImports
+        try require(CloudFixtureProtocol.requests.isEmpty && requests.count == 3 &&
+                    requests.first(where: { $0.source == cachedMusic.standardizedFileURL })?.directory.lastPathComponent == "bgm" &&
+                    requests.first(where: { $0.source.lastPathComponent == "tap.wav" })?.directory == target.layout.sourceRoot,
+                    "确认前提前下载，或音乐和音效目录分配错误")
+        model.cancelImport()
+        model.importFiles(requests, into: target)
+        try await waitForAudioImport { !model.isWriting }
+        let imported = try ProjectAudio.catalog(target.layout)
+        let downloads = CloudFixtureProtocol.requests
+        try require(imported.count == 2 && imported.allSatisfy { $0.status == .configured } &&
+                    model.failures.count == 1 && model.failures[0].hasPrefix("unavailable.wav：") &&
+                    model.feedback?.contains("1 项未导入") == true && downloads.count == 2 &&
+                    downloads.allSatisfy { $0.contains("ref=commit-main") && $0.contains("lfs=true") },
+                    "未复用缓存、下载没有绑定提交、局部失败影响了导入或 AudioConfig 缺失")
+        guard let clip = imported.first(where: { $0.name == "测试 音乐" })?.clip else {
+            throw WorkspaceError(message: "本地未找到导入的音乐")
+        }
+        let original = try Data(contentsOf: cachedMusic)
+        try require(try Data(contentsOf: clip) == original, "导入改变了音频原文件")
+        let duplicates = requests.filter { $0.source.lastPathComponent != "unavailable.wav" }
+        model.importFiles(duplicates, into: target)
+        try await waitForAudioImport { !model.isWriting }
+        let afterRetry = try ProjectAudio.catalog(target.layout)
+        try require(afterRetry.count == 2 && model.failures.count == 2 &&
+                    model.failures.allSatisfy { $0.contains("已有同名音频") } && CloudFixtureProtocol.requests == downloads,
+                    "重复导入覆盖了已有音频，或再次下载了已缓存的文件")
+    }
+
+    @MainActor private static func waitForAudioImport(_ condition: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw WorkspaceError(message: "云端音频导入未在预期时间内完成。")
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {
@@ -166,7 +246,7 @@ private final class CloudFixtureProtocol: URLProtocol, @unchecked Sendable {
                 if parameters["page"] == "2" { return json([entry("trunk/Shared Tables/~$lock.xlsx")]) }
                 return json([entry("trunk/Shared Tables/子目录/配置 表.csv")], headers: ["X-Next-Page": "2"])
             case "trunk/Game/Assets/Audio":
-                return json([entry("trunk/Game/Assets/Audio/bgm/测试 音乐.wav"), entry("trunk/Game/Assets/Audio/cover.png")])
+                return json(["bgm/测试 音乐.wav", "tap.wav", "unavailable.wav", "cover.png"].map { entry(directory + "/" + $0) })
             default: return Reply(data: Data(), status: 404)
             }
         }
@@ -177,7 +257,7 @@ private final class CloudFixtureProtocol: URLProtocol, @unchecked Sendable {
             case "trunk/LubanConfig/luban.conf": return text("{\"dataDir\":\"../Shared Tables\",}")
             case "trunk/Shared Tables/子目录/配置 表.csv":
                 return text("id,value\n1,\(parameters["ref"] == "commit-release" ? "after" : "before")\n")
-            case "trunk/Game/Assets/Audio/bgm/测试 音乐.wav":
+            case "trunk/Game/Assets/Audio/bgm/测试 音乐.wav", "trunk/Game/Assets/Audio/tap.wav":
                 let header: [UInt8] = [82,73,70,70,100,6,0,0,87,65,86,69,102,109,116,32,
                                        16,0,0,0,1,0,1,0,64,31,0,0,128,62,0,0,2,0,16,0,100,97,116,97,64,6,0,0]
                 return Reply(data: Data(header) + Data(repeating: 0, count: 1600), contentType: "audio/wav")

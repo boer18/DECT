@@ -93,7 +93,7 @@ struct GitLabCloudWorkspace: View {
                 ContentUnavailableView("无法读取项目", systemImage: "exclamationmark.triangle", description: Text(error))
             } else if let snapshot = cloud.snapshot, let client = cloud.client {
                 switch section {
-                case "audio": CloudAudioView(client: client, snapshot: snapshot).id(snapshot.id)
+                case "audio": CloudAudioView(client: client, snapshot: snapshot, localProjects: localProjects).id(snapshot.id)
                 case "compare":
                     CloudComparisonWorkspace(client: client, snapshot: snapshot, branches: cloud.branches,
                                              localProjects: localProjects, localSelection: localSelection).id(snapshot.id)
@@ -211,6 +211,7 @@ private struct CloudAudioView: View {
 
     let client: GitLabReadSession
     let snapshot: GitLabProjectSnapshot
+    let localProjects: [ExportProject]
     @StateObject private var player = AudioWorkspaceModel()
     @State private var items: [Item] = []
     @State private var selection = Set<URL>()
@@ -222,6 +223,7 @@ private struct CloudAudioView: View {
     @State private var showsDirectories = false
     @State private var loadingDirectory = false
     @State private var directoryProblem: String?
+    @State private var showsFailures = false
     private let clock = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
 
     private var visible: [Item] {
@@ -241,6 +243,7 @@ private struct CloudAudioView: View {
                 TextField("搜索音频名或路径", text: $query).textFieldStyle(.roundedBorder).frame(width: 205)
                 Button("读取其他目录…") { directoryProblem = nil; showsDirectories = true }.disabled(loading)
                 Button("导入音频…") {}.disabled(true).help("GitLab 音频库只读")
+                importMenu(for: visible.filter { selection.contains($0.id) })
             }.padding(12)
             Divider()
             if loading {
@@ -256,6 +259,16 @@ private struct CloudAudioView: View {
             controls
         }
         .task { await load() }
+        .sheet(item: $player.importTarget, onDismiss: player.cancelImport) { target in
+            AudioImportSheet(target: target, requests: $player.pendingImports, cancel: player.cancelImport, submit: {
+                let requests = player.pendingImports
+                player.cancelImport()
+                player.importFiles(requests, into: target)
+            })
+        }
+        .sheet(isPresented: $showsFailures) {
+            AudioOperationDetails(feedback: player.feedback, failures: player.failures) { showsFailures = false }
+        }
         .sheet(isPresented: $showsDirectories) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("读取其他音频目录").font(.title3.bold())
@@ -271,7 +284,7 @@ private struct CloudAudioView: View {
                 }
             }.padding(20).frame(width: 480).interactiveDismissDisabled(loadingDirectory)
         }
-        .onDisappear { player.stop() }
+        .onDisappear { player.stop(); player.cancelImport() }
         .onReceive(clock) { _ in player.updatePlaybackPosition() }
     }
 
@@ -286,7 +299,9 @@ private struct CloudAudioView: View {
                 .width(min: 260, ideal: 470)
         }
         .contextMenu(forSelectionType: URL.self) { ids in
-            if ids.count == 1, let item = rows.first(where: { ids.contains($0.id) }) {
+            let selected = rows.filter { ids.contains($0.id) }
+            if !selected.isEmpty { importMenu(for: selected) }
+            if selected.count == 1, let item = selected.first {
                 Button("复制音频名") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(item.row.name, forType: .string)
@@ -300,6 +315,20 @@ private struct CloudAudioView: View {
             selection = [rows[index].id]
             return index
         })
+    }
+
+    private func importMenu(for selected: [Item]) -> some View {
+        Menu("导入到本地项目") {
+            ForEach(localProjects) { target in
+                Button(target.name) {
+                    let originals = Dictionary(uniqueKeysWithValues: selected.map { ($0.id.standardizedFileURL, $0.entry) })
+                    player.queueCloudImport(selected.map { (url: $0.id, kind: $0.kind) }, to: target) { [client, snapshot, originals] url in
+                        guard let entry = originals[url] else { throw WorkspaceError(message: "找不到云端音频。") }
+                        return try await client.file(entry, in: snapshot)
+                    }
+                }.help(target.rootURL.path)
+            }
+        }.disabled(selected.isEmpty || localProjects.isEmpty || !player.canQueueProjectImport)
     }
 
     private func play(_ row: ProjectAudioRow) -> some View {
@@ -334,8 +363,12 @@ private struct CloudAudioView: View {
                 }
             } else { Text("选择一行开始试听").foregroundStyle(.secondary) }
             Spacer()
+            if player.isResolvingImport || player.isWriting { ProgressView().controlSize(.small) }
             if let feedback = player.feedback {
-                Text(feedback).lineLimit(1).help(player.failures.joined(separator: "\n"))
+                Text(feedback).lineLimit(1).help(feedback)
+                if !player.failures.isEmpty {
+                    Button("查看详情") { showsFailures = true }.buttonStyle(.link)
+                }
             }
         }.font(.caption).padding(.horizontal, 16).frame(height: 49)
     }

@@ -13,7 +13,11 @@ struct ProjectAudioLayout: Sendable {
     }
 
     func defaultDestination(for source: URL, sourceLayout: ProjectAudioLayout? = nil) -> URL {
-        if AudioKind.of(source, inside: sourceLayout) == .music {
+        defaultDestination(for: AudioKind.of(source, inside: sourceLayout))
+    }
+
+    func defaultDestination(for kind: AudioKind) -> URL {
+        if kind == .music {
             return destinations.first { $0.deletingLastPathComponent().path == sourceRoot.path &&
                 $0.lastPathComponent.caseInsensitiveCompare("bgm") == .orderedSame } ?? sourceRoot
         }
