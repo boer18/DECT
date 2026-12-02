@@ -37,6 +37,7 @@ final class AudioWorkspaceModel: ObservableObject {
     private var loadID = UUID()
     private var playbackID = UUID()
     private var importResolutionID = UUID()
+    var previewLoader: (@Sendable (URL) async throws -> URL)?
 
     var canQueueImport: Bool { layout != nil && !isLoading && !isWriting && !isResolvingImport && importTarget == nil }
 
@@ -198,14 +199,19 @@ final class AudioWorkspaceModel: ObservableObject {
         let id = playbackID
         current = row
         isPreparing = true
+        let loader = previewLoader
         Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                Result { try AudioPreviewFile.prepare(clip) }
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<(URL, Data?), Error> in
+                do {
+                    let source = try await loader?(clip) ?? clip
+                    return .success((source, try AudioPreviewFile.prepare(source)))
+                } catch { return .failure(error) }
             }.value
             guard playbackID == id else { return }
             isPreparing = false
             do {
-                let player = try AudioPreviewFile.player(for: clip, preparedData: result.get())
+                let (source, data) = try result.get()
+                let player = try AudioPreviewFile.player(for: source, preparedData: data)
                 self.player = player
                 player.volume = Float(volume)
                 player.numberOfLoops = loopsPlayback ? -1 : 0
@@ -508,7 +514,7 @@ struct AudioWorkspaceView: View {
     }
 }
 
-private struct AudioPreviewArrowKeys: NSViewRepresentable {
+struct AudioPreviewArrowKeys: NSViewRepresentable {
     let advance: (Bool) -> Int?
 
     func makeNSView(context: Context) -> KeyView { KeyView() }

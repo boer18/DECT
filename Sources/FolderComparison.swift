@@ -493,9 +493,21 @@ final class FolderComparisonModel: ObservableObject {
         }
     }
 
+    enum ComparisonInput {
+        case folder(URL)
+        case files([String: URL])
+
+        func catalog() throws -> [String: URL] {
+            switch self {
+            case .folder(let root): return try FolderComparer.catalog(root)
+            case .files(let files): return files
+            }
+        }
+    }
+
     private struct ComparisonRoots {
-        let old: URL
-        let new: URL
+        let old: ComparisonInput
+        let new: ComparisonInput
         let temporaryRoot: URL?
     }
 
@@ -656,7 +668,7 @@ final class FolderComparisonModel: ObservableObject {
         startComparison(
             initialStatus: "正在扫描文件夹…",
             completionPrefix: "文件夹对比完成") {
-                ComparisonRoots(old: oldRoot, new: newRoot, temporaryRoot: nil)
+                ComparisonRoots(old: .folder(oldRoot), new: .folder(newRoot), temporaryRoot: nil)
             }
     }
 
@@ -669,9 +681,15 @@ final class FolderComparisonModel: ObservableObject {
             initialStatus: "正在读取 Git 历史配置表…",
             completionPrefix: "Git 历史对比完成") {
                 let snapshot = try GitHistoryProvider.materializeSnapshot(repository: repository, commit: commit)
-                return ComparisonRoots(old: snapshot.dataRoot, new: repository.currentDataRoot,
+                return ComparisonRoots(old: .folder(snapshot.dataRoot), new: .folder(repository.currentDataRoot),
                                        temporaryRoot: snapshot.rootURL)
             }
+    }
+
+    func runCloud(old: ComparisonInput, new: ComparisonInput) {
+        startComparison(initialStatus: "正在比较配置表…", completionPrefix: "云端表格对比完成") {
+            ComparisonRoots(old: old, new: new, temporaryRoot: nil)
+        }
     }
 
     private func startComparison(initialStatus: String, completionPrefix: String,
@@ -690,7 +708,7 @@ final class FolderComparisonModel: ObservableObject {
                 if let temporaryRoot {
                     DispatchQueue.main.sync { self.installGitSnapshot(temporaryRoot) }
                 }
-                let old = try FolderComparer.catalog(roots.old), new = try FolderComparer.catalog(roots.new)
+                let old = try roots.old.catalog(), new = try roots.new.catalog()
                 let paths = Set(old.keys).union(new.keys).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
                 for (index, path) in paths.enumerated() {
                     try token.check()
@@ -1326,19 +1344,32 @@ struct ComparisonSheetTableView: View {
     }
 }
 
+struct CloudComparisonControls {
+    let header: AnyView
+    let preparing: Bool
+    let canRun: Bool
+    let run: () -> Void
+    let cancel: () -> Void
+}
+
 struct FolderComparisonView: View {
     @ObservedObject var model: FolderComparisonModel
     let project: ExportProject?
-    let openFiles: (URL?, URL?) -> Void
+    let openFiles: ((URL?, URL?) -> Void)?
+    var cloud: CloudComparisonControls? = nil
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Picker("对比来源", selection: $model.sourceMode) {
-                    ForEach(ComparisonSourceMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 220).fixedSize().disabled(model.isRunning)
+                if cloud == nil {
+                    Picker("对比来源", selection: $model.sourceMode) {
+                        ForEach(ComparisonSourceMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 220).fixedSize().disabled(model.isRunning)
+                }
                 Spacer(minLength: 4)
-                Button(model.isRunning ? "对比中…" : "开始对比") { model.run() }
-                    .buttonStyle(.borderedProminent).disabled(model.isRunning || !model.canRun)
+                Button(cloud?.preparing == true ? "正在下载…" : (model.isRunning ? "对比中…" : "开始对比")) {
+                    if let cloud { cloud.run() } else { model.run() }
+                }.buttonStyle(.borderedProminent).disabled(model.isRunning || cloud?.preparing == true || !(cloud?.canRun ?? model.canRun))
+                if let cloud, cloud.preparing { Button("停止下载", action: cloud.cancel) }
                 if model.isRunning { Button("停止") { model.stop() } }
                 if !model.isRunning && !model.files.isEmpty {
                     Button("核对完成") { model.finishReview() }
@@ -1348,7 +1379,9 @@ struct FolderComparisonView: View {
                 }
             }.padding(.horizontal, 16).padding(.top, 12)
             HStack(spacing: 12) {
-                if model.sourceMode == .folders {
+                if let cloud {
+                    cloud.header
+                } else if model.sourceMode == .folders {
                     folder(old: true); Image(systemName: "arrow.right").foregroundStyle(.secondary); folder(old: false)
                 } else {
                     gitSelector
@@ -1388,7 +1421,7 @@ struct FolderComparisonView: View {
                 }.frame(width: geometry.size.width, height: geometry.size.height)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear { model.configureGitProject(project) }
+        .onAppear { if cloud == nil { model.configureGitProject(project) } }
         .onChange(of: project?.id) { _, _ in model.configureGitProject(project) }
         .onChange(of: model.sourceMode) { _, _ in model.sourceModeDidChange(project: project) }
         .onChange(of: model.sheetFilter) { _, _ in model.page = 0; model.activeDifferenceIndex = 0 }
@@ -1472,10 +1505,13 @@ struct FolderComparisonView: View {
                             Button("重置大小") { model.resetComparisonZoom() }
                                 .help("恢复为 100%；也可以用触控板捏合，或按住 ⌘ 滚轮缩放")
                         }
-                        Button(model.sourceMode == .gitHistory ? "在编辑工作区打开当前表" : "在编辑工作区打开新旧表") {
-                            openFiles(model.sourceMode == .gitHistory ? nil : file.oldURL, file.newURL)
+                        if let openFiles {
+                            Button(model.sourceMode == .gitHistory ? "在编辑工作区打开当前表" : "在编辑工作区打开新旧表") {
+                                openFiles(model.sourceMode == .gitHistory ? nil : file.oldURL, file.newURL)
+                            }.disabled(file.oldURL?.pathExtension.lowercased() != "xlsx" && file.newURL?.pathExtension.lowercased() != "xlsx")
+                        } else if cloud != nil {
+                            Button("在编辑工作区打开新旧表") {}.disabled(true).help("云端对比结果只读")
                         }
-                            .disabled(file.oldURL?.pathExtension.lowercased() != "xlsx" && file.newURL?.pathExtension.lowercased() != "xlsx")
                         Button(model.isChecked(file) ? "已检查" : "标记已检查") { model.markSelectedChecked() }
                             .buttonStyle(.borderedProminent)
                             .tint(model.isChecked(file) ? .green : .accentColor)

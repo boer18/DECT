@@ -41,6 +41,18 @@ enum AppHelpContent {
             ]
         ),
         AppHelpTopic(
+            id: "gitlab",
+            title: "公司 GitLab 项目",
+            icon: "cloud",
+            summary: "从项目栏右侧连接 GitLab，读取具有权限且配置结构完整的项目。",
+            blocks: [
+                AppHelpBlock("登录", text: "在浏览器完成公司 GitLab 登录和 2FA，创建只勾选 read_api 的访问令牌，再粘贴到工具的登录窗口。记住登录时，令牌存入 macOS 钥匙串。"),
+                AppHelpBlock("使用云端项目", text: "工具按仓库地址排除本地已有项目。右侧可加载更多项目或搜索仓库。在云端项目中可只读查看配置表、试听音频，并与本地项目或另一云端分支对比。"),
+                AppHelpBlock("缓存与刷新", text: "记住登录后，重新打开工具会恢复已有项目列表，同一提交复用目录和已经下载的文件。需要最新内容时，手动刷新项目列表或当前分支。"),
+                AppHelpBlock("退出登录", text: "在项目栏右侧的 GitLab 账户菜单退出，工具会清除已保存的令牌和当前账号的缓存。")
+            ]
+        ),
+        AppHelpTopic(
             id: "audio",
             title: "试听与导入音频",
             icon: "waveform",

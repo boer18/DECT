@@ -1,0 +1,204 @@
+#if SMOKE_TEST
+import Foundation
+
+enum GitLabCloudSmokeTests {
+    @MainActor static func run() throws {
+        var outcome: Result<Void, Error>?
+        Task {
+            do { try await exercise(); outcome = .success(()) }
+            catch { outcome = .failure(error) }
+        }
+        let deadline = Date().addingTimeInterval(20)
+        while outcome == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        guard let outcome else { throw WorkspaceError(message: "GitLab 模拟接口验证超时。") }
+        try outcome.get()
+        print("GitLab 回归通过：本地地址去重、按需翻页、轻量项目验证、配置表和 LFS 音频、分支对比、跨会话缓存和退出清理")
+    }
+
+    private static func exercise() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [CloudFixtureProtocol.self]
+        let client = GitLabReadSession(token: "smoke-token", configuration: configuration)
+        let cacheRoot = FileManager.default.temporaryDirectory.appendingPathComponent("DECT-GitLabSmoke-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: cacheRoot) }
+        let username = try await client.username()
+        try require(username == "fixture", "登录返回用户名错误")
+        try require(CompanyGitLab.repositoryPath(for: "git@gitlab.diandian.info:Group/Name.git") == "group/name" &&
+                    CompanyGitLab.repositoryPath(for: "https://gitlab.funplus.io/group/Name.git") == "group/name" &&
+                    CompanyGitLab.repositoryPath(for: "ssh://git@gitlab.diandian.info:22/Group/Sub/Name.git") == "group/sub/name" &&
+                    CompanyGitLab.repositoryPath(for: "https://github.com/group/name.git") == nil,
+                    "GitLab SSH、HTTPS、旧域名或同名其它服务器的归一化错误")
+        await client.enableCache(for: username, directory: cacheRoot)
+        let first = try await client.repositoryPage(1, search: "")
+        try require(first.repositories.map(\.id) == [1, 2] && first.next == 2, "我的仓库没有按页加载")
+        let next = try await client.repositoryPage(first.next ?? 2, search: "")
+        try require(next.repositories.map(\.id) == [3] && next.next == nil, "下一页项目端点错误")
+        let searched = try await client.repositoryPage(1, search: "game")
+        try require(searched.repositories.map(\.id) == [1], "按名称搜索未使用 GitLab 查询")
+        let repos = first.repositories + next.repositories
+        let art = try await client.structure(repos[1], ref: "main")
+        let incomplete = try await client.structure(repos[2], ref: "main")
+        try require(art == nil && incomplete == nil, "美术资源仓库或无完整构建结构的仓库误判为项目")
+        CloudFixtureProtocol.reset()
+        guard let indexed = try await client.verifyProject(repos[0]) else {
+            throw WorkspaceError(message: "完整工程未通过项目列表验证")
+        }
+        let validationRequests = CloudFixtureProtocol.requests
+        try require(validationRequests.contains { $0.contains("per_page=30") } &&
+                    !validationRequests.contains { $0.contains("Shared%20Tables") && $0.contains("page=2&") },
+                    "项目验证读取了整个配置表目录")
+        await client.saveCatalog(GitLabCatalogCache(projects: [indexed], nextPage: 2, refreshedAt: Date()))
+        let branches = try await client.branches(repos[0])
+        try require(branches.count == 2 && branches.last?.name == "release/audio", "含斜杠的分支名读取失败")
+        let main = try await client.snapshot(repos[0], branch: branches[0])
+        let release = try await client.snapshot(repos[0], branch: branches[1])
+        try require(main.structure.unityPath == "trunk/Game" && main.structure.dataPath == "trunk/Shared Tables",
+                    "嵌套 Unity 或 Luban 的相对 dataDir 解析错误")
+        let audio = try await client.audio(main)
+        try require(audio.map(\.name) == ["测试 音乐.wav"], "音频格式筛选或中文路径错误")
+        let music = try await client.file(audio[0], in: main)
+        try require((try? AudioPreviewFile.duration(music)) == 0.1, "LFS 音频未按原文件下载")
+        let old = try await client.tableFiles(main)
+        let new = try await client.tableFiles(release)
+        let key = "子目录/配置 表.csv"
+        let comparison = FolderComparer.compare(path: key, oldURL: old[key], newURL: new[key], alignKeys: false,
+                                                cancellation: ComparisonCancellation())
+        try require(comparison.status == .changed && comparison.differences.contains { $0.old == "before" && $0.new == "after" },
+                    "云端分支数据对比错误")
+        await client.close(removeCache: false)
+        let reopened = GitLabReadSession(token: "smoke-token", configuration: configuration)
+        await reopened.enableCache(for: username, directory: cacheRoot)
+        CloudFixtureProtocol.reset()
+        let catalog = await reopened.readCatalog()
+        try require(catalog?.projects == [indexed] && catalog?.nextPage == 2 && CloudFixtureProtocol.requests.isEmpty,
+                    "重开时没有直接恢复项目与分页缓存")
+        let authorized = try await reopened.branch(repos[0], name: "main")
+        let resumed = try await reopened.snapshot(repos[0], branch: authorized)
+        let restoredTables = try await reopened.tables(resumed)
+        let restoredAudio = try await reopened.audio(resumed)
+        let restoredFile = try await reopened.file(audio[0], in: resumed)
+        try require(CloudFixtureProtocol.requests.count == 1 && restoredTables.count == 1 && restoredAudio == audio && restoredFile == music,
+                    "同一提交打开时重复下载项目结构、表格目录或音频")
+        await reopened.close()
+        try require(!FileManager.default.fileExists(atPath: music.path), "退出后云端文件缓存没有清理")
+        let rejected = GitLabReadSession(token: "expired", configuration: configuration)
+        do {
+            _ = try await rejected.username()
+            throw WorkspaceError(message: "错误令牌通过认证")
+        } catch let error as GitLabHTTPError {
+            try require(error.status == 401, "没有识别过期令牌")
+        }
+        await rejected.close()
+    }
+
+    private static func require(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw WorkspaceError(message: message) }
+    }
+}
+
+private final class CloudFixtureProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var log: [String] = []
+    static var requests: [String] { lock.withLock { log } }
+    static func reset() { lock.withLock { log.removeAll() } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.withLock { Self.log.append(request.url?.absoluteString ?? "") }
+        let result = fixture()
+        let headers = ["Content-Type": result.contentType, "Content-Length": String(result.data.count)]
+            .merging(result.headers) { _, extra in extra }
+        let response = HTTPURLResponse(url: request.url!, statusCode: result.status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: result.data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    private struct Reply {
+        let data: Data
+        var contentType = "application/json"
+        var headers: [String: String] = [:]
+        var status = 200
+    }
+
+    private func fixture() -> Reply {
+        guard request.httpMethod == "GET", let url = request.url, url.host == CompanyGitLab.host,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return Reply(data: Data(), status: 500)
+        }
+        guard request.value(forHTTPHeaderField: "PRIVATE-TOKEN") == "smoke-token" else {
+            return Reply(data: Data(), status: 401)
+        }
+        let path = components.percentEncodedPath.split(separator: "/").dropFirst(2).map { $0.removingPercentEncoding ?? "" }
+        let parameters = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        if path == ["user"] { return json(["username": "fixture"]) }
+        if path == ["projects"] {
+            if parameters["search"] == "game", parameters["membership"] == nil { return json([repo(1, "game")]) }
+            guard parameters["membership"] == "true", parameters["per_page"] == "16" else { return Reply(data: Data(), status: 500) }
+            if parameters["page"] == "2" { return json([repo(3, "incomplete")]) }
+            return json([repo(1, "game"), repo(2, "art")], headers: ["X-Next-Page": "2"])
+        }
+        guard path.count >= 4, let id = Int(path[1]) else { return Reply(data: Data(), status: 404) }
+        if path[3] == "branches" {
+            if path.count == 5 {
+                if path[4] == "release/audio" { return json(["name": "release/audio", "commit": ["id": "commit-release"]]) }
+                return json(["name": "main", "commit": ["id": "commit-main"]])
+            }
+            return json([["name": "main", "commit": ["id": "commit-main"]],
+                         ["name": "release/audio", "commit": ["id": "commit-release"]]])
+        }
+        if path[3] == "tree" {
+            let directory = parameters["path"] ?? ""
+            if id == 2 { return json(directory.isEmpty ? [entry("Assets", directory: true)] : []) }
+            if id == 3 { return json(directory.isEmpty ? [entry("Config", directory: true)] : []) }
+            switch directory {
+            case "": return json([entry("trunk", directory: true)])
+            case "trunk": return json(["trunk/Game", "trunk/LubanConfig", "trunk/Shared Tables"].map { entry($0, directory: true) })
+            case "trunk/Game":
+                return json(["Assets", "Packages", "ProjectSettings"].map { entry("trunk/Game/" + $0, directory: true) })
+            case "trunk/LubanConfig":
+                return json([entry("trunk/LubanConfig/gen_plus.sh"), entry("trunk/LubanConfig/luban.conf")])
+            case "trunk/Shared Tables":
+                if parameters["page"] == "2" { return json([entry("trunk/Shared Tables/~$lock.xlsx")]) }
+                return json([entry("trunk/Shared Tables/子目录/配置 表.csv")], headers: ["X-Next-Page": "2"])
+            case "trunk/Game/Assets/Audio":
+                return json([entry("trunk/Game/Assets/Audio/bgm/测试 音乐.wav"), entry("trunk/Game/Assets/Audio/cover.png")])
+            default: return Reply(data: Data(), status: 404)
+            }
+        }
+        if path[3] == "files", path.count == 6, path[5] == "raw", parameters["lfs"] == "true" {
+            switch path[4] {
+            case "trunk/Game/ProjectSettings/ProjectVersion.txt": return text("m_EditorVersion: 2022.3.62f2")
+            case "trunk/Game/Packages/manifest.json": return text("{\"dependencies\":{}}")
+            case "trunk/LubanConfig/luban.conf": return text("{\"dataDir\":\"../Shared Tables\",}")
+            case "trunk/Shared Tables/子目录/配置 表.csv":
+                return text("id,value\n1,\(parameters["ref"] == "commit-release" ? "after" : "before")\n")
+            case "trunk/Game/Assets/Audio/bgm/测试 音乐.wav":
+                let header: [UInt8] = [82,73,70,70,100,6,0,0,87,65,86,69,102,109,116,32,
+                                       16,0,0,0,1,0,1,0,64,31,0,0,128,62,0,0,2,0,16,0,100,97,116,97,64,6,0,0]
+                return Reply(data: Data(header) + Data(repeating: 0, count: 1600), contentType: "audio/wav")
+            default: break
+            }
+        }
+        return Reply(data: Data(), status: 404)
+    }
+
+    private func repo(_ id: Int, _ name: String) -> [String: Any] {
+        ["id": id, "name": name, "path_with_namespace": "team/" + name, "default_branch": "main"]
+    }
+
+    private func entry(_ path: String, directory: Bool = false) -> [String: String] {
+        ["path": path, "type": directory ? "tree" : "blob", "mode": directory ? "040000" : "100644"]
+    }
+
+    private func json(_ value: Any, headers: [String: String] = [:]) -> Reply {
+        Reply(data: (try? JSONSerialization.data(withJSONObject: value)) ?? Data(), headers: headers)
+    }
+
+    private func text(_ value: String) -> Reply { Reply(data: Data(value.utf8), contentType: "text/plain") }
+}
+#endif

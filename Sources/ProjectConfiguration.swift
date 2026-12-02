@@ -243,7 +243,10 @@ enum ProjectConfigurationResolver {
 
     private static func dataDirectory(from fileURL: URL) -> String? {
         guard let source = try? String(contentsOf: fileURL, encoding: .utf8) else { return nil }
+        return dataDirectory(in: source)
+    }
 
+    static func dataDirectory(in source: String) -> String? {
         // Luban accepts JSON-like configuration files and existing projects in
         // the workspace use both strict JSON and trailing-comma JSON. Prefer a
         // real JSON decode, then fall back to the small field we need so old

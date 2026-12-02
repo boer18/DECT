@@ -3069,6 +3069,11 @@ struct OneClickTableExportApp: App {
 struct LanguageReaderSmokeTest {
     @MainActor static func main() {
         let paths = Array(CommandLine.arguments.dropFirst())
+        if paths.first == "--gitlab-cloud-smoke" {
+            do { try GitLabCloudSmokeTests.run() }
+            catch { fputs("GitLab 回归失败：\(error.localizedDescription)\n", stderr); Foundation.exit(1) }
+            return
+        }
         if paths.first == "--clipboard-smoke" {
             do { try WorkspaceSmokeTests.clipboard() }
             catch { fputs("粘贴回归失败：\(error.localizedDescription)\n", stderr); Foundation.exit(1) }

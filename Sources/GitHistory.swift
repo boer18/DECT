@@ -61,6 +61,15 @@ enum GitHistoryProvider {
     private static let fieldSeparator: Character = "\u{1F}"
     private static let branchFieldSeparator: Character = "\t"
 
+    static func configuredRemoteURLs(at repository: URL) -> [String] {
+        guard let configured = try? output(["-C", repository.path, "config", "--local", "--get-regexp", #"^remote\..*\.url$"#]) else {
+            return []
+        }
+        return configured.split(whereSeparator: \.isNewline).compactMap {
+            $0.split(maxSplits: 1, whereSeparator: \.isWhitespace).last.map(String.init)
+        }
+    }
+
     static func discover(projectURL: URL, dataRootURL: URL? = nil) throws -> GitRepositoryInfo {
         let projectRoot = projectURL.resolvingSymlinksInPath().standardizedFileURL
         let repositoryPath = try output([

@@ -485,23 +485,33 @@ struct WorkspaceRootView: View {
     @StateObject private var workspace = TableWorkspaceModel()
     @StateObject private var comparison = FolderComparisonModel()
     @StateObject private var audio = AudioWorkspaceModel()
+    @StateObject private var cloud = GitLabCloudModel()
     @State private var audioDropTargeted = false
     @AppStorage("workspaceSection") private var section = "tables"
     private let exportButtonHeight: CGFloat = 30
+    private struct LocalInventory: Equatable {
+        let projects: [URL]
+        let ready: Bool
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 Label("表格工具", systemImage: "square.grid.3x3.fill").font(.headline).foregroundStyle(.tint)
-                Picker("工作区", selection: $section) {
-                    Text("配置表").tag("tables"); Text("表格对比").tag("compare"); Text("多语言").tag("language")
-                    Text("音频").tag("audio"); Text("导表日志").tag("export")
-                }.pickerStyle(.segmented).frame(width: 465)
+                WorkspaceSectionPicker(selection: $section, cloudSelected: cloud.selectedProject != nil)
+                    .frame(width: 465, height: 24)
                 Spacer()
                 Menu {
                     Button("选择 Project 目录…") { exporter.chooseScanRoot() }
                     Button("重新扫描工程") { exporter.scan() }
                     Button("管理项目…") { exporter.showsProjectManagement = true }.disabled(exporter.projects.isEmpty)
-                    Button("翻译 API 设置…") { language.showsTranslationSettings = true }
+                    if cloud.user == nil {
+                        Button("登录公司 GitLab…") { cloud.showsLogin = true }
+                    } else {
+                        Button("刷新云端项目") { cloud.refresh() }
+                        Button("退出 GitLab 登录") { Task { await cloud.signOut() } }
+                    }
+                    Button("翻译 API 设置…") { language.showsTranslationSettings = true }.disabled(cloud.selectedProject != nil)
                     Divider()
                     Text("版本 \(AppUpdater.currentVersion)")
                     Button("版本与更新说明…") { updater.showsPanel = true; Task { await updater.check() } }
@@ -510,35 +520,105 @@ struct WorkspaceRootView: View {
                 HStack(spacing: 8) {
                     Button { exportCurrent() } label: {
                         Label(exporter.isExporting ? "正在导表…" : "导表", systemImage: "play.fill")
-                    }.buttonStyle(.borderedProminent).disabled(exporter.selectedProject == nil || exporter.isExporting || language.isBusy || workspace.isBusy)
+                    }.buttonStyle(.borderedProminent).disabled(cloud.selectedProject != nil || exporter.selectedProject == nil || exporter.isExporting || language.isBusy || workspace.isBusy)
                         .controlSize(.regular).frame(height: exportButtonHeight)
                         .keyboardShortcut(.return, modifiers: .command)
-                    if let project = exporter.selectedProject, ProjectConfigurationResolver.hasFrameworkTables(in: project) {
-                        Button { runExport(project, kind: .framework) } label: {
+                    let frameworkAvailable = exporter.selectedProject.flatMap(ProjectConfigurationResolver.frameworkLayout(in:)) != nil
+                    if cloud.selectedProject != nil || exporter.selectedProject.map(ProjectConfigurationResolver.hasFrameworkTables(in:)) == true {
+                        Button { if let project = exporter.selectedProject { runExport(project, kind: .framework) } } label: {
                             Label(exporter.isExporting && exporter.activeExportKind == .framework ? "正在导出框架表…" : "导出框架表", systemImage: "square.stack.3d.up")
                         }
                         .buttonStyle(.bordered).controlSize(.regular)
                         .frame(height: exportButtonHeight)
-                        .disabled(exporter.isExporting || language.isBusy || workspace.isBusy || ProjectConfigurationResolver.frameworkLayout(in: project) == nil)
-                        .help(ProjectConfigurationResolver.frameworkLayout(in: project) != nil
+                        .disabled(cloud.selectedProject != nil || exporter.isExporting || language.isBusy || workspace.isBusy || !frameworkAvailable)
+                        .help(cloud.selectedProject != nil ? "GitLab 项目只读" : (frameworkAvailable
                             ? "使用当前项目的 gen_framework.sh 导出框架 Excel 配置表"
-                            : "发现框架表，但缺少有效的 gen_framework.sh、luban_framework.conf 或框架数据目录")
+                            : "发现框架表，但缺少有效的 gen_framework.sh、luban_framework.conf 或框架数据目录"))
                     }
                 }
             }.frame(height: 32).padding(.horizontal, 18).padding(.vertical, 12)
+            HStack(spacing: 0) {
+                localProjectBar.frame(maxWidth: .infinity)
+                Divider().frame(height: 26).padding(.horizontal, 12)
+                cloudProjectBar.frame(maxWidth: .infinity)
+            }.padding(.horizontal, 18).padding(.bottom, 10)
+            Divider()
+            Group {
+                if cloud.selectedProject != nil {
+                    GitLabCloudWorkspace(cloud: cloud, section: section, localProjects: exporter.projects, localSelection: exporter.selectedID)
+                } else {
+                    localWorkspace
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            Divider()
+            HStack {
+                if let project = cloud.selectedProject {
+                    Label(project.pathWithNamespace, systemImage: "cloud").lineLimit(1)
+                    Spacer()
+                    Text("GitLab · 只读").foregroundStyle(.secondary)
+                } else {
+                    Circle().fill(exporter.state.color).frame(width: 6, height: 6)
+                    Text(exporter.state.description)
+                    if exporter.isExporting { Button("查看日志") { section = "export" }.buttonStyle(.link) }
+                    Spacer()
+                    Text(exporter.selectedProject?.displayPath ?? "请选择工程").foregroundStyle(.secondary)
+                    Text("·  ⌘↩ 导表").foregroundStyle(.tertiary)
+                }
+            }.font(.caption).padding(.horizontal, 18).padding(.vertical, 8)
+        }
+        .frame(minWidth: 1120, minHeight: 700)
+        .overlay {
+            if cloud.selectedProject == nil, section == "audio", audioDropTargeted, audio.canQueueImport {
+                Rectangle().strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: cloud.selectedProject == nil && section == "audio" && audio.canQueueImport ? [UTType.fileURL] : [],
+                isTargeted: $audioDropTargeted, perform: acceptAudioDrop)
+        .background(WorkspaceCloseBehavior())
+        .sheet(isPresented: $updater.showsPanel,
+               onDismiss: { updater.updatePanelDidDismiss() }) {
+            AppUpdatePanel(updater: updater).interactiveDismissDisabled(updater.busy)
+        }
+        .sheet(isPresented: $exporter.showsProjectManagement) { ProjectManagementPanel(exporter: exporter) }
+        .sheet(isPresented: $updater.showsReleaseNotes,
+               onDismiss: { updater.dismissReleaseNotes() }) {
+            AppReleaseNotesPanel(updater: updater)
+        }
+        .sheet(isPresented: $language.showsTranslationSettings) {
+            TranslationSettingsView(onSaved: { })
+        }
+        .sheet(isPresented: $cloud.showsLogin) { GitLabSignInSheet(model: cloud) }
+        .sheet(isPresented: $cloud.showsProjectSearch) { GitLabProjectSearchSheet(model: cloud) }
+        .onChange(of: menuRouter.pendingAction) { _, action in
+            handleMenuAction(action)
+        }
+        .task {
+            exporter.start()
+            updater.mayRestart = { !workspace.hasPendingChanges && !workspace.isBusy && !exporter.isExporting && !language.isBusy && language.pendingChangeCount == 0 && !comparison.isRunning && !audio.isWriting }
+            updater.start()
+            WorkspaceApplicationDelegate.hasUnsavedWork = { workspace.hasPendingChanges || workspace.isBusy || exporter.isExporting || language.isBusy || language.pendingChangeCount > 0 || comparison.isRunning || audio.isWriting || updater.busy }
+            await cloud.restore()
+        }
+        .task(id: LocalInventory(projects: exporter.projects.map(\.rootURL), ready: exporter.hasScanned)) {
+            await cloud.setLocalProjects(exporter.projects, ready: exporter.hasScanned)
+        }
+    }
+
+    private var localProjectBar: some View {
             HStack(spacing: 8) {
-                Text("项目").font(.caption).foregroundStyle(.secondary)
+                Text("本地项目").font(.caption).foregroundStyle(.secondary).fixedSize()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 0) {
                         ForEach(exporter.projects) { project in
-                            Button { exporter.selectedID = project.id } label: {
+                            let selected = cloud.selectedProject == nil && project.id == exporter.selectedID
+                            Button { cloud.deselect(); exporter.selectedID = project.id } label: {
                                 HStack(spacing: 6) {
-                                    Circle().fill(project.id == exporter.selectedID ? Color.accentColor : Color.secondary.opacity(0.4)).frame(width: 6, height: 6)
-                                    Text(project.name).font(.system(size: 12, weight: project.id == exporter.selectedID ? .semibold : .regular))
+                                    Circle().fill(selected ? Color.accentColor : Color.secondary.opacity(0.4)).frame(width: 6, height: 6)
+                                    Text(project.name).font(.system(size: 12, weight: selected ? .semibold : .regular))
                                         .lineLimit(1)
                                 }.padding(.horizontal, 14).padding(.vertical, 10)
                                     .frame(minWidth: 92, minHeight: 40)
-                                    .background(project.id == exporter.selectedID ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                                    .background(selected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                                     // The visual gap belongs to the button, so
                                     // adjacent tabs have continuous hit areas.
                                     .padding(.horizontal, 4).padding(.vertical, 2)
@@ -559,12 +639,68 @@ struct WorkspaceRootView: View {
                 Button { exporter.showsProjectManagement = true } label: { Image(systemName: "slider.horizontal.3") }
                     .help("管理项目顺序与备注名")
                     .disabled(exporter.projects.isEmpty || exporter.isExporting || language.isBusy || audio.isWriting)
-                if let project = exporter.selectedProject {
+                if cloud.selectedProject == nil, let project = exporter.selectedProject {
                     Button { NSWorkspace.shared.activateFileViewerSelecting([project.rootURL]) } label: { Image(systemName: "folder") }.help("打开当前项目")
                 }
-            }.padding(.horizontal, 18).padding(.bottom, 10)
-            Divider()
-            Group {
+            }
+    }
+
+    private var cloudProjectBar: some View {
+        HStack(spacing: 7) {
+            Label("云端项目", systemImage: "cloud").font(.caption).foregroundStyle(.secondary).fixedSize()
+            if cloud.user == nil {
+                Spacer()
+                if cloud.signingIn { ProgressView().controlSize(.small) }
+                Button("登录 GitLab…") { cloud.showsLogin = true }
+                    .disabled(cloud.signingIn)
+            } else {
+                if cloud.projects.isEmpty {
+                    Text(cloud.scanStatus ?? "暂无云端项目")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .help(cloud.scanStatus ?? "")
+                    Spacer()
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 3) {
+                            ForEach(cloud.projects) { project in
+                                let selected = cloud.selectedProject?.id == project.id
+                                Button {
+                                    if !["tables", "compare", "audio"].contains(section) { section = "tables" }
+                                    if !selected { cloud.select(project) }
+                                } label: {
+                                    Label(project.name, systemImage: selected ? "cloud.fill" : "cloud")
+                                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                        .lineLimit(1).padding(.horizontal, 12).frame(height: 40)
+                                        .background(selected ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                                        .contentShape(Rectangle())
+                                }.buttonStyle(.plain).help(project.pathWithNamespace)
+                            }
+                        }
+                    }.disabled(exporter.isExporting || language.isBusy || audio.isWriting)
+                }
+                if cloud.scanning { ProgressView().controlSize(.small).help(cloud.scanStatus ?? "") }
+                if cloud.nextPage != nil {
+                    Button { cloud.loadMore() } label: { Label("加载更多项目", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
+                        .disabled(cloud.scanning).help("加载下一页云端仓库")
+                }
+                Button { cloud.showsProjectSearch = true } label: {
+                    Label("搜索云端项目", systemImage: "magnifyingglass").labelStyle(.iconOnly)
+                }.help(cloud.search.isEmpty ? "按名称搜索云端项目" : "当前搜索 · \(cloud.search)")
+                Menu {
+                    if let user = cloud.user { Text(user) }
+                    if let status = cloud.scanStatus { Text(status) }
+                    Divider()
+                    Button("刷新项目") { cloud.refresh() }
+                    if !cloud.search.isEmpty { Button("返回我的仓库") { cloud.refresh(search: "") } }
+                    if cloud.nextPage != nil { Button("加载更多项目") { cloud.loadMore() }.disabled(cloud.scanning) }
+                    Button("更换访问令牌…") { cloud.showsLogin = true }
+                    Button("退出登录") { Task { await cloud.signOut() } }
+                } label: { Image(systemName: "person.crop.circle") }.help("GitLab 账户")
+            }
+        }
+    }
+
+    @ViewBuilder private var localWorkspace: some View {
                 switch section {
                 case "tables":
                     TableWorkspaceView(projects: exporter.projects, projectID: exporter.selectedID, catalog: catalog, workspace: workspace, exportAction: runExport)
@@ -581,53 +717,12 @@ struct WorkspaceRootView: View {
                     AudioWorkspaceView(project: exporter.selectedProject, projects: exporter.projects, model: audio)
                 default: ExportLogWorkspace(model: exporter)
                 }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            Divider()
-            HStack {
-                Circle().fill(exporter.state.color).frame(width: 6, height: 6)
-                Text(exporter.state.description).font(.caption)
-                if exporter.isExporting { Button("查看日志") { section = "export" }.buttonStyle(.link) }
-                Spacer()
-                Text(exporter.selectedProject?.displayPath ?? "请选择工程").font(.caption).foregroundStyle(.secondary)
-                Text("·  ⌘↩ 导表").font(.caption).foregroundStyle(.tertiary)
-            }.padding(.horizontal, 18).padding(.vertical, 8)
-        }
-        .frame(minWidth: 1120, minHeight: 700)
-        .overlay {
-            if section == "audio", audioDropTargeted, audio.canQueueImport {
-                Rectangle().strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
-            }
-        }
-        .onDrop(of: section == "audio" && audio.canQueueImport ? [UTType.fileURL] : [],
-                isTargeted: $audioDropTargeted, perform: acceptAudioDrop)
-        .background(WorkspaceCloseBehavior())
-        .sheet(isPresented: $updater.showsPanel,
-               onDismiss: { updater.updatePanelDidDismiss() }) {
-            AppUpdatePanel(updater: updater).interactiveDismissDisabled(updater.busy)
-        }
-        .sheet(isPresented: $exporter.showsProjectManagement) { ProjectManagementPanel(exporter: exporter) }
-        .sheet(isPresented: $updater.showsReleaseNotes,
-               onDismiss: { updater.dismissReleaseNotes() }) {
-            AppReleaseNotesPanel(updater: updater)
-        }
-        .sheet(isPresented: $language.showsTranslationSettings) {
-            TranslationSettingsView(onSaved: { })
-        }
-        .onChange(of: menuRouter.pendingAction) { _, action in
-            handleMenuAction(action)
-        }
-        .task {
-            exporter.start()
-            updater.mayRestart = { !workspace.hasPendingChanges && !workspace.isBusy && !exporter.isExporting && !language.isBusy && language.pendingChangeCount == 0 && !comparison.isRunning && !audio.isWriting }
-            updater.start()
-            WorkspaceApplicationDelegate.hasUnsavedWork = { workspace.hasPendingChanges || workspace.isBusy || exporter.isExporting || language.isBusy || language.pendingChangeCount > 0 || comparison.isRunning || audio.isWriting || updater.busy }
-        }
     }
 
     private func acceptAudioDrop(_ providers: [NSItemProvider]) -> Bool {
         let fileType = UTType.fileURL.identifier
         let files = providers.filter { $0.hasItemConformingToTypeIdentifier(fileType) }
-        guard section == "audio", audio.canQueueImport, !files.isEmpty, let project = exporter.selectedProject else { return false }
+        guard cloud.selectedProject == nil, section == "audio", audio.canQueueImport, !files.isEmpty, let project = exporter.selectedProject else { return false }
         Task { @MainActor in
             var urls: [URL] = []
             for provider in files {
@@ -639,7 +734,7 @@ struct WorkspaceRootView: View {
                 }
                 if let url { urls.append(url) }
             }
-            guard section == "audio", exporter.selectedID == project.id else { return }
+            guard cloud.selectedProject == nil, section == "audio", exporter.selectedID == project.id else { return }
             audio.queueImport(urls, for: project)
         }
         return true
@@ -656,7 +751,7 @@ struct WorkspaceRootView: View {
         case .manageProjects:
             if !exporter.projects.isEmpty { exporter.showsProjectManagement = true }
         case .translationSettings:
-            language.showsTranslationSettings = true
+            if cloud.selectedProject == nil { language.showsTranslationSettings = true }
         case .updateNotes:
             updater.showsPanel = true
             Task { await updater.check() }
@@ -671,7 +766,7 @@ struct WorkspaceRootView: View {
         runExport(project, kind: .game)
     }
     private func runExport(_ project: ExportProject, kind: TableExportKind) {
-        guard !exporter.isExporting, !workspace.isBusy, !language.isBusy else { return }
+        guard cloud.selectedProject == nil, !exporter.isExporting, !workspace.isBusy, !language.isBusy else { return }
         let framework = kind == .framework ? ProjectConfigurationResolver.frameworkLayout(in: project) : nil
         guard kind != .framework || framework != nil else { return }
         let finish = { workspace.saveProject(project, dataRoot: framework?.dataRootURL) {
@@ -681,6 +776,44 @@ struct WorkspaceRootView: View {
             language.savePendingChanges(afterSave: finish)
         }
         else { finish() }
+    }
+}
+
+private struct WorkspaceSectionPicker: NSViewRepresentable {
+    @Binding var selection: String
+    let cloudSelected: Bool
+
+    static let sections = ["tables", "compare", "language", "audio", "export"]
+    static let cloudSections: Set<String> = ["tables", "compare", "audio"]
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(labels: ["配置表", "表格对比", "多语言", "音频", "导表日志"],
+                                         trackingMode: .selectOne, target: context.coordinator,
+                                         action: #selector(Coordinator.selectSegment(_:)))
+        for index in Self.sections.indices { control.setWidth(89, forSegment: index) }
+        control.setAccessibilityLabel("工作区")
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.selection = $selection
+        for (index, section) in Self.sections.enumerated() {
+            control.setEnabled(!cloudSelected || Self.cloudSections.contains(section), forSegment: index)
+        }
+        control.selectedSegment = Self.sections.firstIndex(of: selection) ?? 0
+    }
+
+    final class Coordinator: NSObject {
+        var selection: Binding<String>
+        init(selection: Binding<String>) { self.selection = selection }
+
+        @objc func selectSegment(_ sender: NSSegmentedControl) {
+            guard WorkspaceSectionPicker.sections.indices.contains(sender.selectedSegment),
+                  sender.isEnabled(forSegment: sender.selectedSegment) else { return }
+            selection.wrappedValue = WorkspaceSectionPicker.sections[sender.selectedSegment]
+        }
     }
 }
 
