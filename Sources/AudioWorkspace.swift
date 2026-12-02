@@ -4,6 +4,15 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct AudioImportTarget: Identifiable {
+    let project: ExportProject
+    let layout: ProjectAudioLayout
+    var sourceLayout: ProjectAudioLayout? = nil
+    var unavailableCount = 0
+
+    var id: ExportProject.ID { project.id }
+}
+
 @MainActor
 final class AudioWorkspaceModel: ObservableObject {
     @Published private(set) var layout: ProjectAudioLayout?
@@ -19,14 +28,17 @@ final class AudioWorkspaceModel: ObservableObject {
     @Published private(set) var duration = 0.0
     @Published private(set) var position = 0.0
     @Published var volume: Double = 0.8 { didSet { player?.volume = Float(volume) } }
+    @Published var loopsPlayback = true { didSet { player?.numberOfLoops = loopsPlayback ? -1 : 0 } }
     @Published var pendingImports: [ProjectAudioImport] = []
-    @Published var showsImport = false
+    @Published var importTarget: AudioImportTarget?
+    @Published private(set) var isResolvingImport = false
 
     private var player: AVAudioPlayer?
     private var loadID = UUID()
     private var playbackID = UUID()
+    private var importResolutionID = UUID()
 
-    var canQueueImport: Bool { layout != nil && !isLoading && !isWriting && !showsImport }
+    var canQueueImport: Bool { layout != nil && !isLoading && !isWriting && !isResolvingImport && importTarget == nil }
 
     func load(_ project: ExportProject?, reset: Bool = false) {
         guard !isWriting else { return }
@@ -36,8 +48,7 @@ final class AudioWorkspaceModel: ObservableObject {
             stop()
             feedback = nil
             failures = []
-            pendingImports = []
-            showsImport = false
+            cancelImport()
             layout = nil
             rows = []
         }
@@ -75,18 +86,65 @@ final class AudioWorkspaceModel: ObservableObject {
         return panel.runModal() == .OK ? panel.urls : []
     }
 
-    func queueImport(_ urls: [URL]) {
+    func queueImport(_ urls: [URL], for project: ExportProject) {
         guard canQueueImport, let layout else { return }
-        var seen = Set<URL>()
-        let files = urls.filter(\.isFileURL).map(\.standardizedFileURL).filter { seen.insert($0).inserted }
-        pendingImports = files.map { ProjectAudioImport(source: $0, directory: layout.defaultDestination(for: $0)) }
-        showsImport = !pendingImports.isEmpty
+        prepareImports(urls, target: AudioImportTarget(project: project, layout: layout))
     }
 
-    func importFiles(_ requests: [ProjectAudioImport], project: ExportProject) {
-        guard !isLoading, !isWriting, let layout, !requests.isEmpty else { return }
+    func queueProjectImport(_ selectedRows: [ProjectAudioRow], to project: ExportProject) {
+        guard canQueueImport, let sourceLayout = layout else { return }
+        let clips = selectedRows.compactMap(\.playableClip)
+        guard !clips.isEmpty else { return }
+        let id = UUID()
+        importResolutionID = id
+        isResolvingImport = true
+        feedback = "正在读取 \(project.name) 的音频目录…"
+        failures = []
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try ProjectAudio.resolve(project) }
+            }.value
+            guard importResolutionID == id else { return }
+            isResolvingImport = false
+            switch result {
+            case .success(let targetLayout) where targetLayout.unityRoot.path != sourceLayout.unityRoot.path:
+                feedback = nil
+                prepareImports(clips, target: AudioImportTarget(project: project, layout: targetLayout,
+                                                               sourceLayout: sourceLayout,
+                                                               unavailableCount: selectedRows.count - clips.count))
+            case .success:
+                feedback = "\(project.name) 与当前项目使用同一个 Unity 工程"
+            case .failure(let error):
+                feedback = "无法导入到 \(project.name)"
+                failures = [error.localizedDescription]
+            }
+        }
+    }
+
+    func cancelImport() {
+        if isResolvingImport { feedback = nil }
+        importResolutionID = UUID()
+        isResolvingImport = false
+        pendingImports = []
+        importTarget = nil
+    }
+
+    private func prepareImports(_ urls: [URL], target: AudioImportTarget) {
+        var seen = Set<URL>()
+        let files = urls.filter(\.isFileURL).map(\.standardizedFileURL).filter { seen.insert($0).inserted }
+        guard !files.isEmpty else { return }
+        pendingImports = files.map {
+            ProjectAudioImport(source: $0, directory: target.layout.defaultDestination(for: $0, sourceLayout: target.sourceLayout))
+        }
+        importTarget = target
+    }
+
+    func importFiles(_ requests: [ProjectAudioImport], into target: AudioImportTarget) {
+        guard !isLoading, !isWriting, !requests.isEmpty else { return }
         isWriting = true
-        feedback = "正在导入 \(requests.count) 个音频…"
+        let layout = target.layout
+        let suffix = target.sourceLayout == nil ? "" : "到 \(target.project.name)"
+        feedback = "正在导入 \(requests.count) 个音频\(suffix)…"
         failures = []
         Task {
             let (count, errors) = await Task.detached(priority: .userInitiated) {
@@ -100,10 +158,10 @@ final class AudioWorkspaceModel: ObservableObject {
                     return (0, ["读取项目音频失败：\(error.localizedDescription)"])
                 }
             }.value
-            feedback = "已导入 \(count) 个音频并生成配置" + (errors.isEmpty ? "" : " · \(errors.count) 项未导入")
+            feedback = "已导入 \(count) 个音频\(suffix)并生成配置" + (errors.isEmpty ? "" : " · \(errors.count) 项未导入")
             failures = errors
             isWriting = false
-            load(project)
+            if target.sourceLayout == nil { load(target.project) }
         }
     }
 
@@ -127,11 +185,11 @@ final class AudioWorkspaceModel: ObservableObject {
     }
 
     func toggle(_ row: ProjectAudioRow) {
-        guard let clip = row.clip, row.status != .notDownloaded else { return }
+        guard let clip = row.playableClip else { return }
         if current?.id == row.id {
             if isPreparing { stop() }
             else if let player {
-                if isPlaying { player.pause(); isPlaying = false }
+                if isPlaying { player.pause(); position = player.currentTime; isPlaying = false }
                 else { start(player) }
             }
             return
@@ -150,6 +208,7 @@ final class AudioWorkspaceModel: ObservableObject {
                 let player = try AudioPreviewFile.player(for: clip, preparedData: result.get())
                 self.player = player
                 player.volume = Float(volume)
+                player.numberOfLoops = loopsPlayback ? -1 : 0
                 duration = player.duration
                 start(player)
             } catch {
@@ -158,6 +217,18 @@ final class AudioWorkspaceModel: ObservableObject {
                 failures = [error.localizedDescription]
             }
         }
+    }
+
+    func previewNeighbor(in rows: [ProjectAudioRow], forward: Bool) -> Int? {
+        guard isPlaying || isPreparing, let current else { return nil }
+        let currentIndex = rows.firstIndex { $0.id == current.id }
+        let canPlay: (Int) -> Bool = { rows[$0].playableClip != nil }
+        let next = forward
+            ? rows.indices.dropFirst(currentIndex.map { $0 + 1 } ?? 0).first(where: canPlay)
+            : rows.indices.prefix(currentIndex ?? rows.count).last(where: canPlay)
+        guard let next else { return nil }
+        toggle(rows[next])
+        return next
     }
 
     private func start(_ player: AVAudioPlayer) {
@@ -194,6 +265,7 @@ final class AudioWorkspaceModel: ObservableObject {
 
 struct AudioWorkspaceView: View {
     let project: ExportProject?
+    let projects: [ExportProject]
     @ObservedObject var model: AudioWorkspaceModel
     @State private var search = ""
     @State private var filter = AudioFilter.all
@@ -248,20 +320,19 @@ struct AudioWorkspaceView: View {
             showsFailures = false
             model.load(project, reset: true)
         }
-        .onDisappear { model.stop() }
+        .onDisappear { model.stop(); model.cancelImport() }
         .onReceive(playbackClock) { _ in model.updatePlaybackPosition() }
-        .sheet(isPresented: $model.showsImport) {
-            if let project, let layout = model.layout {
-                AudioImportSheet(projectName: project.name, layout: layout, requests: $model.pendingImports, cancel: {
-                    model.showsImport = false
-                }, submit: {
-                    model.showsImport = false
+        .sheet(item: $model.importTarget, onDismiss: model.cancelImport) { target in
+            AudioImportSheet(target: target, requests: $model.pendingImports, cancel: model.cancelImport, submit: {
+                let requests = model.pendingImports
+                model.cancelImport()
+                if target.sourceLayout == nil {
                     filter = .all
                     kind = nil
                     search = ""
-                    model.importFiles(model.pendingImports, project: project)
-                })
-            }
+                }
+                model.importFiles(requests, into: target)
+            })
         }
         .sheet(isPresented: $showsFailures) {
             VStack(alignment: .leading, spacing: 14) {
@@ -292,7 +363,9 @@ struct AudioWorkspaceView: View {
             }.labelsHidden().frame(width: 100).disabled(model.layout == nil)
             Button { model.load(project) } label: { Label("刷新", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
                 .disabled(project == nil || model.isLoading || model.isWriting).help("刷新音频列表")
-            Button { model.queueImport(model.chooseFiles()) } label: { Label("导入音频…", systemImage: "square.and.arrow.down") }
+            Button {
+                if let project { model.queueImport(model.chooseFiles(), for: project) }
+            } label: { Label("导入音频…", systemImage: "square.and.arrow.down") }
                 .buttonStyle(.borderedProminent).disabled(!model.canQueueImport)
                 .help("也可把音频拖到音频工作区任意位置")
         }.padding(.horizontal, 18).padding(.vertical, 12)
@@ -302,7 +375,7 @@ struct AudioWorkspaceView: View {
         let rows = filteredRows
         return Table(rows, selection: $selection) {
             TableColumn("试听") { row in
-                if row.clip != nil && row.status != .notDownloaded { playButton(row) }
+                if row.playableClip != nil { playButton(row) }
             }.width(50)
             TableColumn("音频名称") { row in
                 Text(row.name).fontWeight(model.current?.id == row.id ? .semibold : .regular)
@@ -332,6 +405,17 @@ struct AudioWorkspaceView: View {
             }.width(76)
         }
         .contextMenu(forSelectionType: URL.self) { selected in
+            let selectedRows = rows.filter { selected.contains($0.id) }
+            let otherProjects = projects.filter { $0.id != project?.id }
+            if !selectedRows.isEmpty {
+                Menu("导入音频到其他项目") {
+                    ForEach(otherProjects) { target in
+                        Button(target.name) { model.queueProjectImport(selectedRows, to: target) }
+                            .help(target.rootURL.path)
+                    }
+                }.disabled(!model.canQueueImport || otherProjects.isEmpty ||
+                            !selectedRows.contains { $0.playableClip != nil })
+            }
             if let row = selectedRow(selected, in: rows) {
                 if let clip = row.clip { Button("显示源音频") { reveal(clip) } }
                 if let config = row.config { Button("显示 AudioConfig") { reveal(config) } }
@@ -343,6 +427,11 @@ struct AudioWorkspaceView: View {
         } primaryAction: { selected in
             if let row = selectedRow(selected, in: rows) { model.toggle(row) }
         }
+        .background(AudioPreviewArrowKeys { forward in
+            guard let index = model.previewNeighbor(in: rows, forward: forward) else { return nil }
+            selection = [rows[index].id]
+            return index
+        })
         .overlay {
             if rows.isEmpty {
                 ContentUnavailableView(search.isEmpty && filter == .all && kind == nil ? "还没有音频" : "没有匹配的音频",
@@ -379,6 +468,12 @@ struct AudioWorkspaceView: View {
                 playButton(row, withLabel: true)
                 Button { model.stop() } label: { Image(systemName: "stop.fill") }
                     .buttonStyle(.borderless).help("停止试听")
+            }
+            Toggle(isOn: $model.loopsPlayback) {
+                Label("循环播放", systemImage: "repeat.1").labelStyle(.iconOnly)
+            }.toggleStyle(.button)
+                .help(model.loopsPlayback ? "循环播放已开启" : "循环播放已关闭")
+            if let row = model.current {
                 Text(row.name).font(.callout.weight(.medium)).lineLimit(1).frame(maxWidth: 230)
                 if model.isPreparing {
                     ProgressView().controlSize(.small)
@@ -413,19 +508,73 @@ struct AudioWorkspaceView: View {
     }
 }
 
+private struct AudioPreviewArrowKeys: NSViewRepresentable {
+    let advance: (Bool) -> Int?
+
+    func makeNSView(context: Context) -> KeyView { KeyView() }
+    func updateNSView(_ view: KeyView, context: Context) { view.advance = advance }
+    static func dismantleNSView(_ view: KeyView, coordinator: ()) { view.removeMonitor() }
+
+    final class KeyView: NSView {
+        var advance: ((Bool) -> Int?)?
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self else { return event }
+                return self.handle(event)
+            }
+        }
+
+        func removeMonitor() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        private func handle(_ event: NSEvent) -> NSEvent? {
+            guard let window, event.window === window, window.attachedSheet == nil,
+                  event.keyCode == 125 || event.keyCode == 126,
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                  !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
+                  !(window.firstResponder is NSSlider), !(window.firstResponder is NSPopUpButton),
+                  let index = advance?(event.keyCode == 125) else { return event }
+            if let content = window.contentView, let table = visibleTable(in: content), index < table.numberOfRows {
+                table.scrollRowToVisible(index)
+            }
+            return nil
+        }
+
+        private func visibleTable(in view: NSView) -> NSTableView? {
+            guard !view.isHiddenOrHasHiddenAncestor else { return nil }
+            if let table = view as? NSTableView { return table }
+            for child in view.subviews {
+                if let table = visibleTable(in: child) { return table }
+            }
+            return nil
+        }
+    }
+}
+
 private struct AudioImportSheet: View {
-    let projectName: String
-    let layout: ProjectAudioLayout
+    let target: AudioImportTarget
     @Binding var requests: [ProjectAudioImport]
     let cancel: () -> Void
     let submit: () -> Void
+    private var layout: ProjectAudioLayout { target.layout }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
-            Text("导入到 \(projectName)").font(.title3.bold())
+            Text("导入到 \(target.project.name)").font(.title3.bold())
+                .help(target.project.rootURL.path)
             Text("AudioConfig：\(layout.relativePath(layout.configDirectory))").font(.caption).foregroundStyle(.secondary)
             HStack {
                 Text("\(requests.count) 个文件").font(.callout.weight(.medium))
+                if target.unavailableCount > 0 {
+                    Text("另有 \(target.unavailableCount) 项源音频不可用").font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Menu("统一设置目录") {
                     ForEach(layout.destinations, id: \.self) { directory in
@@ -442,7 +591,8 @@ private struct AudioImportSheet: View {
                             .help(request.source.path)
                         Spacer(minLength: 12)
                         if ProjectAudio.extensions.contains(request.source.pathExtension.lowercased()) {
-                            Text(AudioKind.of(request.source).rawValue).font(.caption).foregroundStyle(.secondary)
+                            Text(AudioKind.of(request.source, inside: target.sourceLayout).rawValue)
+                                .font(.caption).foregroundStyle(.secondary)
                             Picker("目标目录", selection: Binding(get: {
                                 requests.first { $0.source == request.source }?.directory ?? request.directory
                             }, set: { directory in

@@ -12,8 +12,8 @@ struct ProjectAudioLayout: Sendable {
         url.standardizedFileURL.pathComponents.dropFirst(unityRoot.pathComponents.count).joined(separator: "/")
     }
 
-    func defaultDestination(for source: URL) -> URL {
-        if AudioKind.of(source) == .music {
+    func defaultDestination(for source: URL, sourceLayout: ProjectAudioLayout? = nil) -> URL {
+        if AudioKind.of(source, inside: sourceLayout) == .music {
             return destinations.first { $0.deletingLastPathComponent().path == sourceRoot.path &&
                 $0.lastPathComponent.caseInsensitiveCompare("bgm") == .orderedSame } ?? sourceRoot
         }
@@ -56,6 +56,7 @@ struct ProjectAudioRow: Identifiable, Sendable {
     let status: AudioConfigStatus
 
     var key: String { (config ?? clip)?.deletingPathExtension().lastPathComponent ?? name }
+    var playableClip: URL? { status == .notDownloaded ? nil : clip }
 }
 
 struct ProjectAudioImport: Identifiable, Sendable {

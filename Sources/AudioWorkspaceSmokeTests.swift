@@ -1,6 +1,7 @@
 #if SMOKE_TEST
 import Foundation
 
+@MainActor
 enum AudioWorkspaceSmokeTests {
     static func run(projectPaths: [String]) throws {
         let manager = FileManager.default
@@ -26,6 +27,11 @@ enum AudioWorkspaceSmokeTests {
                                     dataRootURL: configuration.appendingPathComponent("Datas"),
                                     generatorURL: configuration.appendingPathComponent("gen.sh"), displayPath: "Game")
         let layout = try ProjectAudio.resolve(project)
+        let targetRoot = testRoot.appendingPathComponent("OtherGame")
+        try manager.copyItem(at: root, to: targetRoot)
+        let targetProject = ExportProject(rootURL: targetRoot, configurationRootURL: targetRoot.appendingPathComponent("Config"),
+                                         dataRootURL: targetRoot.appendingPathComponent("Config/Datas"),
+                                         generatorURL: targetRoot.appendingPathComponent("Config/gen.sh"), displayPath: "OtherGame")
         try require(layout.relativePath(layout.configDirectory) == config && layout.destinations.last?.lastPathComponent == "bgm",
                     "嵌套工程未按实际 SoundConfigPath 识别")
 
@@ -79,6 +85,29 @@ enum AudioWorkspaceSmokeTests {
         let afterGenerate = try ProjectAudio.catalog(layout)
         try require(afterGenerate.contains { $0.key == "SFX_legacy" && $0.status == .configured }, "补配置后没有关联已有音频")
         print("音频导入回归通过：嵌套项目、BGM 目录、原始字节、GUID 配对、重名保护、失败无残留、补生成配置")
+        let bgmOnlyByLocation = bgm.appendingPathComponent("quiet.wav")
+        try wav.write(to: bgmOnlyByLocation)
+        let workspace = AudioWorkspaceModel()
+        workspace.load(project, reset: true)
+        try wait("音频工作区读取超时") { !workspace.isLoading && workspace.rows.count == 3 }
+        let selected = workspace.rows.filter { $0.name == "quiet" || $0.name == "SFX_legacy" }
+        workspace.queueProjectImport(selected, to: targetProject)
+        try wait("跨项目导入清单未打开") { workspace.importTarget != nil }
+        if let target = workspace.importTarget {
+            let requests = workspace.pendingImports
+            try require(requests.count == 2 &&
+                        requests.first(where: { $0.source.lastPathComponent == "quiet.wav" })?.directory.lastPathComponent == "bgm",
+                        "跨项目批量导入未沿用源项目音乐分类")
+            workspace.cancelImport()
+            workspace.importFiles(requests, into: target)
+            try wait("跨项目音频写入超时") { !workspace.isWriting }
+            let imported = try ProjectAudio.catalog(target.layout)
+            try require(imported.count == 2 && imported.allSatisfy { $0.status == .configured } &&
+                        workspace.layout?.unityRoot == layout.unityRoot &&
+                        workspace.rows.count == 3 && workspace.failures.isEmpty, "跨项目写入、配置和当前项目保留验证失败")
+        }
+        try preview(workspace, selected)
+        print("音频工作区回归通过：跨项目批量复制、生成配置、上下切换试听、跳过缺失音频、循环开关")
 
         for path in projectPaths {
             let projects = try ProjectScanner().scan(root: URL(fileURLWithPath: path, isDirectory: true))
@@ -98,6 +127,36 @@ enum AudioWorkspaceSmokeTests {
                 print("\(project.name) · \(rows.count) 个音频条目 · \(configured) 个已配置 · WAV/OGG 可解码")
             }
         }
+    }
+
+    private static func preview(_ workspace: AudioWorkspaceModel, _ rows: [ProjectAudioRow]) throws {
+        try require(rows.count == 2 && workspace.loopsPlayback, "未默认开启循环")
+        let unavailable = ProjectAudioRow(id: URL(fileURLWithPath: "/missing.asset"), name: "missing",
+                                          clip: nil, config: nil, status: .missingClip)
+        let ordered = [rows[0], unavailable, rows[1]]
+        workspace.toggle(ordered[0])
+        defer { workspace.stop() }
+        try wait("无法播放试音") { workspace.isPlaying }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        workspace.updatePlaybackPosition()
+        try require(workspace.isPlaying, "短音频未循环")
+        try require(workspace.previewNeighbor(in: ordered, forward: true) == 2 && workspace.current?.id == ordered[2].id,
+                    "下一条未跳过缺失音频")
+        try require(workspace.previewNeighbor(in: ordered, forward: false) == 0 && workspace.current?.id == ordered[0].id,
+                    "上一条未切换试听")
+        try wait("切换后未自动播放") { workspace.isPlaying }
+        workspace.loopsPlayback = false
+        try wait("关闭循环后未结束播放") {
+            workspace.updatePlaybackPosition()
+            return !workspace.isPlaying
+        }
+        try require(workspace.previewNeighbor(in: ordered, forward: true) == nil, "停止播放后仍处理试听切换")
+    }
+
+    private static func wait(_ message: String, until condition: () -> Bool) throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !condition(), Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        try require(condition(), message)
     }
 
     private static func write(_ string: String, at url: URL) throws {

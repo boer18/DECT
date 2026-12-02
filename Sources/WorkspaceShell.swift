@@ -578,7 +578,7 @@ struct WorkspaceRootView: View {
                     LanguageBrowserView(projects: exporter.projects, preferredProjectID: exporter.selectedID,
                         exportAction: { runExport($0, kind: $1) }, model: language)
                 case "audio":
-                    AudioWorkspaceView(project: exporter.selectedProject, model: audio)
+                    AudioWorkspaceView(project: exporter.selectedProject, projects: exporter.projects, model: audio)
                 default: ExportLogWorkspace(model: exporter)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -627,8 +627,7 @@ struct WorkspaceRootView: View {
     private func acceptAudioDrop(_ providers: [NSItemProvider]) -> Bool {
         let fileType = UTType.fileURL.identifier
         let files = providers.filter { $0.hasItemConformingToTypeIdentifier(fileType) }
-        guard section == "audio", audio.canQueueImport, !files.isEmpty else { return false }
-        let projectID = exporter.selectedID
+        guard section == "audio", audio.canQueueImport, !files.isEmpty, let project = exporter.selectedProject else { return false }
         Task { @MainActor in
             var urls: [URL] = []
             for provider in files {
@@ -640,8 +639,8 @@ struct WorkspaceRootView: View {
                 }
                 if let url { urls.append(url) }
             }
-            guard section == "audio", exporter.selectedID == projectID else { return }
-            audio.queueImport(urls)
+            guard section == "audio", exporter.selectedID == project.id else { return }
+            audio.queueImport(urls, for: project)
         }
         return true
     }
