@@ -260,10 +260,9 @@ private struct CloudAudioView: View {
         }
         .task { await load() }
         .sheet(item: $player.importTarget, onDismiss: player.cancelImport) { target in
-            AudioImportSheet(target: target, requests: $player.pendingImports, cancel: player.cancelImport, submit: {
-                let requests = player.pendingImports
+            AudioImportSheet(target: target, requests: $player.pendingImports, cancel: player.cancelImport, submit: { requests, skippedCount in
                 player.cancelImport()
-                player.importFiles(requests, into: target)
+                player.importFiles(requests, into: target, skippedCount: skippedCount)
             })
         }
         .sheet(isPresented: $showsFailures) {

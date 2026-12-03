@@ -28,6 +28,7 @@ struct AudioImportTarget: Identifiable {
     let layout: ProjectAudioLayout
     var source: AudioImportSource = .currentProject
     var unavailableCount = 0
+    var conflicts: [URL: ProjectAudioImportConflict] = [:]
 
     var id: ExportProject.ID { project.id }
 }
@@ -109,7 +110,7 @@ final class AudioWorkspaceModel: ObservableObject {
 
     func queueImport(_ urls: [URL], for project: ExportProject) {
         guard canQueueImport, let layout else { return }
-        prepareImports(urls, target: AudioImportTarget(project: project, layout: layout))
+        resolveImport(urls, to: project, source: .currentProject, currentLayout: layout)
     }
 
     func queueProjectImport(_ selectedRows: [ProjectAudioRow], to project: ExportProject) {
@@ -126,28 +127,38 @@ final class AudioWorkspaceModel: ObservableObject {
     }
 
     private func resolveImport(_ clips: [URL], to project: ExportProject,
-                               source: AudioImportSource, unavailableCount: Int = 0) {
-        guard canQueueProjectImport, !clips.isEmpty else { return }
+                               source: AudioImportSource, unavailableCount: Int = 0, currentLayout: ProjectAudioLayout? = nil) {
+        guard canQueueProjectImport else { return }
+        var seen = Set<URL>()
+        let files = clips.filter(\.isFileURL).map(\.standardizedFileURL).filter { seen.insert($0).inserted }
+        guard !files.isEmpty else { return }
         let id = UUID()
         importResolutionID = id
         isResolvingImport = true
-        feedback = "正在读取 \(project.name) 的音频目录…"
+        feedback = source.updatesCurrentProject ? "正在检查同名音频…" : "正在读取 \(project.name) 的音频目录…"
         failures = []
         Task {
             let result = await Task.detached(priority: .userInitiated) {
-                Result { try ProjectAudio.resolve(project) }
+                Result {
+                    let layout = try currentLayout ?? ProjectAudio.resolve(project)
+                    let conflicts = source.updatesCurrentProject ? try ProjectAudio.importConflicts(for: files, in: layout) : [:]
+                    return (layout, conflicts)
+                }
             }.value
             guard importResolutionID == id else { return }
             isResolvingImport = false
             switch result {
-            case .success(let targetLayout):
+            case .success(let (targetLayout, conflicts)):
                 if case .otherProject(let sourceLayout) = source, targetLayout.unityRoot.path == sourceLayout.unityRoot.path {
                     feedback = "\(project.name) 与当前项目使用同一个 Unity 工程"
                     return
                 }
                 feedback = nil
-                prepareImports(clips, target: AudioImportTarget(project: project, layout: targetLayout,
-                                                               source: source, unavailableCount: unavailableCount))
+                pendingImports = files.map {
+                    ProjectAudioImport(source: $0, directory: targetLayout.defaultDestination(for: source.kind(for: $0)))
+                }
+                importTarget = AudioImportTarget(project: project, layout: targetLayout, source: source,
+                                                 unavailableCount: unavailableCount, conflicts: conflicts)
             case .failure(let error):
                 feedback = "无法导入到 \(project.name)"
                 failures = [error.localizedDescription]
@@ -163,28 +174,20 @@ final class AudioWorkspaceModel: ObservableObject {
         importTarget = nil
     }
 
-    private func prepareImports(_ urls: [URL], target: AudioImportTarget) {
-        var seen = Set<URL>()
-        let files = urls.filter(\.isFileURL).map(\.standardizedFileURL).filter { seen.insert($0).inserted }
-        guard !files.isEmpty else { return }
-        pendingImports = files.map {
-            ProjectAudioImport(source: $0, directory: target.layout.defaultDestination(for: target.source.kind(for: $0)))
-        }
-        importTarget = target
-    }
-
-    func importFiles(_ requests: [ProjectAudioImport], into target: AudioImportTarget) {
+    func importFiles(_ requests: [ProjectAudioImport], into target: AudioImportTarget, skippedCount: Int = 0) {
         guard !isLoading, !isWriting, !requests.isEmpty else { return }
         isWriting = true
         let layout = target.layout
         let source = target.source
         let suffix = source.updatesCurrentProject ? "" : "到 \(target.project.name)"
-        let action: String
-        if case .cloud = source { action = "下载并导入" } else { action = "导入" }
-        feedback = "正在\(action) \(requests.count) 个音频\(suffix)…"
+        let replacing = requests.contains { $0.replacement != nil }
+        if replacing, let playingClip = current?.clip, requests.contains(where: { $0.replacement?.clip == playingClip }) { stop() }
+        if replacing { feedback = "正在处理 \(requests.count) 个音频…" }
+        else if case .cloud = source { feedback = "正在下载并导入 \(requests.count) 个音频\(suffix)…" }
+        else { feedback = "正在导入 \(requests.count) 个音频\(suffix)…" }
         failures = []
         Task {
-            let (count, errors) = await Task.detached(priority: .userInitiated) {
+            let (added, replaced, errors) = await Task.detached(priority: .userInitiated) {
                 var localRequests = requests
                 var downloadErrors: [String] = []
                 if case .cloud(_, let load) = source {
@@ -198,22 +201,29 @@ final class AudioWorkspaceModel: ObservableObject {
                         }
                     }
                 }
-                guard !localRequests.isEmpty else { return (0, downloadErrors) }
+                guard !localRequests.isEmpty else { return (0, 0, downloadErrors) }
                 do {
                     let results = try ProjectAudio.importClips(localRequests, into: layout)
                     let errors = results.compactMap { item in
                         item.error.map { "\(item.request.source.lastPathComponent)：\($0)" }
                     }
-                    return (results.count - errors.count, downloadErrors + errors)
+                    let replaced = results.count { $0.error == nil && $0.request.replacement != nil }
+                    return (results.count - errors.count - replaced, replaced, downloadErrors + errors)
                 } catch {
-                    return (0, downloadErrors + ["读取项目音频失败：\(error.localizedDescription)"])
+                    return (0, 0, downloadErrors + ["读取项目音频失败：\(error.localizedDescription)"])
                 }
             }.value
-            if count == 0 {
-                feedback = "音频导入失败\(source.updatesCurrentProject ? "" : " · \(target.project.name)")"
-            } else {
-                feedback = "已导入 \(count) 个音频\(suffix)并生成配置" + (count == requests.count ? "" : " · \(requests.count - count) 项未导入")
+            var summary: [String] = []
+            if added > 0 { summary.append("已导入 \(added) 个音频\(suffix)并生成配置") }
+            if replaced > 0 { summary.append("已替换 \(replaced) 个音频") }
+            let failed = requests.count - added - replaced
+            if failed > 0 {
+                if replacing { summary.append("\(failed) 项处理失败") }
+                else if added > 0 { summary.append("\(failed) 项未导入") }
+                else { summary.append("音频导入失败\(source.updatesCurrentProject ? "" : " · \(target.project.name)")") }
             }
+            if skippedCount > 0 { summary.append("已跳过 \(skippedCount) 项同名文件") }
+            feedback = summary.joined(separator: " · ")
             failures = errors
             isWriting = false
             if source.updatesCurrentProject { load(target.project) }
@@ -383,15 +393,14 @@ struct AudioWorkspaceView: View {
         .onDisappear { model.stop(); model.cancelImport() }
         .onReceive(playbackClock) { _ in model.updatePlaybackPosition() }
         .sheet(item: $model.importTarget, onDismiss: model.cancelImport) { target in
-            AudioImportSheet(target: target, requests: $model.pendingImports, cancel: model.cancelImport, submit: {
-                let requests = model.pendingImports
+            AudioImportSheet(target: target, requests: $model.pendingImports, cancel: model.cancelImport, submit: { requests, skippedCount in
                 model.cancelImport()
                 if target.source.updatesCurrentProject {
                     filter = .all
                     kind = nil
                     search = ""
                 }
-                model.importFiles(requests, into: target)
+                model.importFiles(requests, into: target, skippedCount: skippedCount)
             })
         }
         .sheet(isPresented: $showsFailures) {
@@ -632,10 +641,32 @@ struct AudioImportSheet: View {
     let target: AudioImportTarget
     @Binding var requests: [ProjectAudioImport]
     let cancel: () -> Void
-    let submit: () -> Void
+    let submit: ([ProjectAudioImport], Int) -> Void
+    @State private var replacements: [URL: URL] = [:]
+    @State private var confirmation: Submission?
     private var layout: ProjectAudioLayout { target.layout }
 
+    private struct Submission: Identifiable {
+        let id = UUID()
+        let requests: [ProjectAudioImport]
+        let skippedCount: Int
+
+        var replacements: [ProjectAudioImport] { requests.filter { $0.replacement != nil } }
+    }
+
+    private var readyRequests: [ProjectAudioImport] {
+        requests.compactMap { request in
+            guard let conflict = target.conflicts[request.source] else { return request }
+            guard case .replaceable(let replacement) = conflict, replacements[replacement.clip] == request.source else { return nil }
+            var approved = request
+            approved.replacement = replacement
+            return approved
+        }
+    }
+
     var body: some View {
+        let ready = readyRequests
+        let hasReplacements = ready.contains { $0.replacement != nil }
         VStack(alignment: .leading, spacing: 13) {
             Text("导入到 \(target.project.name)").font(.title3.bold())
                 .help(target.project.rootURL.path)
@@ -649,25 +680,28 @@ struct AudioImportSheet: View {
                 Menu("统一设置目录") {
                     ForEach(layout.destinations, id: \.self) { directory in
                         Button(directoryName(directory)) {
-                            requests = requests.map { ProjectAudioImport(source: $0.source, directory: directory) }
+                            for index in requests.indices where target.conflicts[requests[index].source] == nil {
+                                requests[index].directory = directory
+                            }
                         }
                     }
-                }.disabled(layout.destinations.count < 2)
+                }.disabled(layout.destinations.count < 2 || !requests.contains { target.conflicts[$0.source] == nil })
             }
             List {
                 ForEach(requests) { request in
                     HStack {
-                        Text(request.source.lastPathComponent).lineLimit(1).truncationMode(.middle)
-                            .help(request.source.path)
+                        sourceLabel(request)
                         Spacer(minLength: 12)
-                        if ProjectAudio.extensions.contains(request.source.pathExtension.lowercased()) {
+                        if let conflict = target.conflicts[request.source] {
+                            conflictControls(conflict, for: request)
+                        } else if ProjectAudio.extensions.contains(request.source.pathExtension.lowercased()) {
                             Text(target.source.kind(for: request.source).rawValue)
                                 .font(.caption).foregroundStyle(.secondary)
                             Picker("目标目录", selection: Binding(get: {
                                 requests.first { $0.source == request.source }?.directory ?? request.directory
                             }, set: { directory in
                                 guard let index = requests.firstIndex(where: { $0.source == request.source }) else { return }
-                                requests[index] = ProjectAudioImport(source: request.source, directory: directory)
+                                requests[index].directory = directory
                             })) {
                                 ForEach(layout.destinations, id: \.self) { Text(directoryName($0)).tag($0) }
                             }.labelsHidden().frame(width: 200)
@@ -682,13 +716,73 @@ struct AudioImportSheet: View {
                 }
             }.listStyle(.bordered(alternatesRowBackgrounds: true))
             HStack {
-                Text("同名资源会保留，导入结果会列出原因。").font(.caption).foregroundStyle(.secondary)
+                Text(target.conflicts.isEmpty ? "同名资源会保留，导入结果会列出原因。" : "同名文件默认跳过。替换会保留原路径和 Unity 配置。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("取消", action: cancel).keyboardShortcut(.cancelAction)
-                Button("导入并生成配置", action: submit).keyboardShortcut(.defaultAction)
-                    .disabled(!requests.contains { ProjectAudio.extensions.contains($0.source.pathExtension.lowercased()) })
+                Button(hasReplacements ? "检查替换…" : "导入并生成配置") {
+                    let skipped = requests.count - ready.count
+                    if hasReplacements { confirmation = Submission(requests: ready, skippedCount: skipped) }
+                    else { submit(ready, skipped) }
+                }.keyboardShortcut(.defaultAction)
+                    .disabled(!ready.contains { ProjectAudio.extensions.contains($0.source.pathExtension.lowercased()) })
             }
         }.padding(20).frame(width: 700, height: 350)
+            .sheet(item: $confirmation) { proposal in
+                replacementConfirmation(proposal)
+            }
+    }
+
+    private func sourceLabel(_ request: ProjectAudioImport) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(request.source.lastPathComponent).lineLimit(1).truncationMode(.middle).help(request.source.path)
+            if case .replaceable(let replacement) = target.conflicts[request.source] {
+                let path = layout.relativePath(replacement.clip)
+                Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(path)
+            }
+        }
+    }
+
+    @ViewBuilder private func conflictControls(_ conflict: ProjectAudioImportConflict, for request: ProjectAudioImport) -> some View {
+        switch conflict {
+        case .replaceable(let replacement):
+            Picker("同名音频处理", selection: Binding(get: {
+                replacements[replacement.clip] == request.source
+            }, set: { replace in
+                if replace { replacements[replacement.clip] = request.source }
+                else if replacements[replacement.clip] == request.source { replacements.removeValue(forKey: replacement.clip) }
+            })) {
+                Text("跳过").tag(false)
+                Text("替换").tag(true)
+            }.pickerStyle(.segmented).labelsHidden().frame(width: 126)
+        case .blocked(let reason):
+            Text(reason).font(.caption).foregroundStyle(.orange).help(reason)
+        }
+    }
+
+    private func replacementConfirmation(_ proposal: Submission) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("确认替换 \(proposal.replacements.count) 个音频", systemImage: "exclamationmark.triangle")
+                .font(.title3.bold())
+            Text("目标项目：\(target.project.name)").help(target.project.rootURL.path)
+            Text("替换会覆盖以下文件的音频内容，保留原路径、Unity .meta 和 AudioConfig。")
+                .font(.callout).foregroundStyle(.secondary)
+            List(proposal.replacements) { request in
+                if let replacement = request.replacement {
+                    Text(layout.relativePath(replacement.clip)).textSelection(.enabled)
+                }
+            }.listStyle(.bordered(alternatesRowBackgrounds: true))
+            HStack {
+                let additions = proposal.requests.count - proposal.replacements.count
+                if additions > 0 { Text("同时导入 \(additions) 个其他文件").font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Button("返回") { confirmation = nil }.keyboardShortcut(.cancelAction)
+                Button("确认替换", role: .destructive) {
+                    confirmation = nil
+                    submit(proposal.requests, proposal.skippedCount)
+                }
+            }
+        }.padding(20).frame(width: 570, height: 300)
     }
 
     private func directoryName(_ url: URL) -> String {

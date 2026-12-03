@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Foundation
 
 struct ProjectAudioLayout: Sendable {
@@ -65,9 +66,47 @@ struct ProjectAudioRow: Identifiable, Sendable {
 
 struct ProjectAudioImport: Identifiable, Sendable {
     let source: URL
-    let directory: URL
+    var directory: URL
+    var replacement: ProjectAudioReplacement? = nil
 
     var id: URL { source }
+}
+
+struct ProjectAudioReplacement: Sendable {
+    let clip: URL
+    fileprivate let version: AudioFileVersion
+}
+
+enum ProjectAudioImportConflict: Sendable {
+    case replaceable(ProjectAudioReplacement)
+    case blocked(String)
+}
+
+fileprivate struct AudioFileVersion: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modified: TimeSpec
+    let changed: TimeSpec
+    let permissions: mode_t
+
+    struct TimeSpec: Equatable, Sendable {
+        let seconds: Int
+        let nanoseconds: Int
+
+        init(_ value: timespec) { seconds = value.tv_sec; nanoseconds = value.tv_nsec }
+    }
+
+    init?(file: URL) {
+        var info = stat()
+        guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        modified = TimeSpec(info.st_mtimespec)
+        changed = TimeSpec(info.st_ctimespec)
+        permissions = info.st_mode & 0o777
+    }
 }
 
 struct ProjectAudioImportResult: Sendable {
@@ -142,8 +181,7 @@ enum ProjectAudio {
     }
 
     static func catalog(_ layout: ProjectAudioLayout) throws -> [ProjectAudioRow] {
-        let clips = try files(in: layout.unityRoot.appendingPathComponent("Assets", isDirectory: true))
-            .filter { extensions.contains($0.pathExtension.lowercased()) }
+        let clips = try audioClips(in: layout)
         let configs = try FileManager.default.contentsOfDirectory(at: layout.configDirectory, includingPropertiesForKeys: nil,
                                                                   options: [.skipsHiddenFiles])
             .filter { $0.pathExtension.lowercased() == "asset" }.sorted { ordered($0.path, $1.path) }
@@ -179,19 +217,80 @@ enum ProjectAudio {
         }
     }
 
+    static func importConflicts(for sources: [URL], in layout: ProjectAudioLayout) throws -> [URL: ProjectAudioImportConflict] {
+        let groups = try Dictionary(grouping: audioClips(in: layout), by: clipNameKey)
+        var conflicts: [URL: ProjectAudioImportConflict] = [:]
+        for source in sources where extensions.contains(source.pathExtension.lowercased()) {
+            guard let sameName = groups[clipNameKey(source)] else { continue }
+            let matching = sameName.filter { $0.pathExtension.lowercased() == source.pathExtension.lowercased() }
+            guard let clip = matching.first else {
+                conflicts[source] = .blocked("项目中已有其他格式的同名音频")
+                continue
+            }
+            guard matching.count == 1 else {
+                conflicts[source] = .blocked("项目中有多个同名同格式音频，无法确定替换目标")
+                continue
+            }
+            guard source.resolvingSymlinksInPath().path != clip.path else {
+                conflicts[source] = .blocked("拖入的是项目中的原文件")
+                continue
+            }
+            guard isLocal(clip, in: layout.unityRoot), let version = AudioFileVersion(file: clip) else {
+                conflicts[source] = .blocked("原音频已移动或不可用，请重新导入")
+                continue
+            }
+            conflicts[source] = .replaceable(ProjectAudioReplacement(clip: clip, version: version))
+        }
+        return conflicts
+    }
+
     static func importClips(_ requests: [ProjectAudioImport], into layout: ProjectAudioLayout) throws -> [ProjectAudioImportResult] {
         try ProjectWriteLock.withLock(for: layout.unityRoot) {
-            let existing = try catalog(layout)
-            var names = Set(existing.compactMap(\.clip).map { nameKey($0.deletingPathExtension().lastPathComponent) })
+            let existing = try audioClips(in: layout)
+            var names = Set(existing.map(clipNameKey))
             return requests.map { request in
                 do {
-                    try importClip(request, into: layout, existingNames: names)
-                    names.insert(nameKey(request.source.deletingPathExtension().lastPathComponent))
+                    if let replacement = request.replacement {
+                        try replaceClip(request.source, with: replacement, in: layout)
+                    } else {
+                        try importClip(request, into: layout, existingNames: names)
+                        names.insert(clipNameKey(request.source))
+                    }
                     return ProjectAudioImportResult(request: request, error: nil)
                 } catch {
                     return ProjectAudioImportResult(request: request, error: error.localizedDescription)
                 }
             }
+        }
+    }
+
+    private static func replaceClip(_ source: URL, with replacement: ProjectAudioReplacement,
+                                    in layout: ProjectAudioLayout) throws {
+        let clip = replacement.clip
+        let ext = clip.pathExtension.lowercased()
+        let assets = layout.unityRoot.appendingPathComponent("Assets", isDirectory: true)
+        let resolvedSource = source.resolvingSymlinksInPath().standardizedFileURL
+        guard extensions.contains(ext), source.pathExtension.lowercased() == ext,
+              clipNameKey(source) == clipNameKey(clip), resolvedSource.path != clip.path else {
+            throw WorkspaceError(message: "替换需要另一份同名、同格式的音频文件。")
+        }
+        guard isLocal(clip, in: assets), AudioFileVersion(file: clip) == replacement.version else {
+            throw WorkspaceError(message: "原音频在确认后已变化，请重新导入。")
+        }
+        let temporary = clip.deletingLastPathComponent().appendingPathComponent(".dect-audio-\(newGUID()).\(ext)")
+        defer { try? manager.removeItem(at: temporary) }
+        guard AudioFileVersion(file: resolvedSource) != nil else { throw WorkspaceError(message: "找不到可读取的新音频文件。") }
+        try manager.copyItem(at: resolvedSource, to: temporary)
+        guard AudioFileVersion(file: temporary) != nil, try AudioPreviewFile.duration(temporary) > 0 else {
+            throw WorkspaceError(message: "无法读取新音频内容。")
+        }
+        try manager.setAttributes([.posixPermissions: replacement.version.permissions], ofItemAtPath: temporary.path)
+        guard isLocal(clip, in: assets), AudioFileVersion(file: clip) == replacement.version else {
+            throw WorkspaceError(message: "原音频在确认后已变化，请重新导入。")
+        }
+        // Staging beside the original lets rename publish the validated audio atomically.
+        guard Darwin.rename(temporary.path, clip.path) == 0 else {
+            throw WorkspaceError(message: "无法替换原音频：\(String(cString: strerror(errno)))")
         }
     }
 
@@ -246,6 +345,13 @@ enum ProjectAudio {
 
     static func nameKey(_ name: String) -> String {
         name.precomposedStringWithCanonicalMapping.lowercased()
+    }
+
+    private static func clipNameKey(_ clip: URL) -> String { nameKey(clip.deletingPathExtension().lastPathComponent) }
+
+    private static func audioClips(in layout: ProjectAudioLayout) throws -> [URL] {
+        let assets = layout.unityRoot.appendingPathComponent("Assets", isDirectory: true)
+        return try files(in: assets).filter { extensions.contains($0.pathExtension.lowercased()) }
     }
 
     private static func requireVacant(_ urls: [URL]) throws {

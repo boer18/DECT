@@ -64,6 +64,7 @@ enum AudioWorkspaceSmokeTests {
         }
         let unchanged = try Data(contentsOf: asset)
         try require(unchanged == original, "同名导入改变了旧配置")
+        try replaceAudio(source: source, clip: clip, asset: asset, in: project, layout: layout, original: wav)
         let broken = testRoot.appendingPathComponent("broken.wav")
         try write("invalid wave", at: broken)
         let before = try ProjectAudio.catalog(layout).count
@@ -127,6 +128,56 @@ enum AudioWorkspaceSmokeTests {
                 print("\(project.name) · \(rows.count) 个音频条目 · \(configured) 个已配置 · WAV/OGG 可解码")
             }
         }
+    }
+
+    private static func replaceAudio(source: URL, clip: URL, asset: URL, in project: ExportProject,
+                                     layout: ProjectAudioLayout, original: Data) throws {
+        let manager = FileManager.default
+        let workspace = AudioWorkspaceModel()
+        var newAudio = original
+        newAudio[newAudio.count - 1] = 1
+        try newAudio.write(to: source)
+        let configAndMetadata = [clip.appendingPathExtension("meta"), asset, asset.appendingPathExtension("meta")]
+        let fingerprints = try configAndMetadata.map { try Data(contentsOf: $0) }
+        workspace.load(project, reset: true)
+        try wait("替换前未读取项目音频") { !workspace.isLoading }
+        workspace.queueImport([source], for: project)
+        try wait("同名音频清单未加载") { !workspace.isResolvingImport }
+        guard let target = workspace.importTarget, var request = workspace.pendingImports.first,
+              case .replaceable(let replacement) = target.conflicts[request.source] else {
+            throw WorkspaceError(message: "导入清单未识别可替换的旧音频")
+        }
+        try require(request.replacement == nil && replacement.clip.path == clip.path && Data(contentsOf: clip) == original,
+                    "同名文件未默认保留，或匹配到其他路径")
+        workspace.cancelImport()
+        request.replacement = replacement
+        workspace.importFiles([request], into: target)
+        try wait("替换未完成") { !workspace.isWriting && !workspace.isLoading }
+        try require(workspace.feedback?.contains("已替换 1 个音频") == true && workspace.failures.isEmpty &&
+                    Data(contentsOf: clip) == newAudio && configAndMetadata.map { try Data(contentsOf: $0) } == fingerprints,
+                    "未替换音频原件，或改写了 Unity Meta 和 AudioConfig")
+
+        let stale = try ProjectAudio.importClips([request], into: layout)
+        try require(stale.first?.error?.contains("已变化") == true && Data(contentsOf: clip) == newAudio,
+                    "旧确认可重放并再次修改目标")
+        let current = try ProjectAudio.importConflicts(for: [source], in: layout)
+        guard case .replaceable(let stillPresent) = current[source] else { throw WorkspaceError(message: "无法重新读取目标音频") }
+        request.replacement = stillPresent
+        try Data("invalid audio".utf8).write(to: source)
+        let invalid = try ProjectAudio.importClips([request], into: layout)
+        try require(invalid.first?.error != nil && Data(contentsOf: clip) == newAudio &&
+                    !manager.contentsOfDirectory(atPath: clip.deletingLastPathComponent().path).contains { $0.hasPrefix(".dect-audio-") },
+                    "无效输入损坏了旧音频或留下暂存文件")
+
+        let alternate = source.deletingPathExtension().appendingPathExtension("ogg")
+        let mismatched = try ProjectAudio.importConflicts(for: [alternate], in: layout)
+        guard case .blocked = mismatched[alternate] else { throw WorkspaceError(message: "跨格式同名文件可误触发替换") }
+        let duplicate = layout.sourceRoot.appendingPathComponent(clip.lastPathComponent)
+        try original.write(to: duplicate)
+        defer { try? manager.removeItem(at: duplicate) }
+        let ambiguous = try ProjectAudio.importConflicts(for: [source], in: layout)
+        guard case .blocked = ambiguous[source] else { throw WorkspaceError(message: "多个同名文件时仍可替换") }
+        print("音频替换回归通过：同名默认保留、按原路径替换、原 Unity Meta 和 AudioConfig 保留、过期确认防重放、损坏文件保护、格式及重名歧义检查")
     }
 
     private static func preview(_ workspace: AudioWorkspaceModel, _ rows: [ProjectAudioRow]) throws {
