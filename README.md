@@ -1,5 +1,7 @@
 # 表格工具
 
+**1.11.1** 翻译与一致性检查接口强制切换至 Winky Gemini（`gemini-helium`），升级后自动迁移已有 OpenAI 端点与模型设置并保留个人 API Key；兼容原生 Gemini `:generateContent` 协议并支持在设置中一键恢复默认。
+
 **1.11.0** 新增「活动排期」横向甘特图工作区：识别含活动/赛季时间轴的项目结构后，可视化查看并拖拽调整卡牌赛季、BattlePass、新旧活动、常驻与周循环排期，对照美国节假日与大活动日并发，修改后直接写回原表。
 
 **1.10.4** 本地音频导入支持在两次确认后替换同名、同格式的资源，保留原路径、Unity Meta 和 AudioConfig。
@@ -469,8 +471,8 @@ Project 根目录
 | 项目 | 值 |
 | --- | --- |
 | 应用名称 | 表格工具 |
-| 版本 | 1.11.0 |
-| Build | 20261228.1 |
+| 版本 | 1.11.1 |
+| Build | 20261228.2 |
 | Bundle ID | `io.centurygames.one-click-table-export` |
 | 最低 macOS | 14.0 |
 | 目标架构 | Apple Silicon / `arm64` |

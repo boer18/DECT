@@ -845,8 +845,8 @@ enum WorkbookContentImporter {
 }
 
 struct TranslationAPIConfiguration {
-    static let defaultEndpoint = "https://lumos.diandian.info/winky/openai/v1/chat/completions"
-    static let defaultModel = "gpt-4o"
+    static let defaultEndpoint = "https://lumos.diandian.info/winky/gemini/v1/chat/completions"
+    static let defaultModel = "gemini-helium"
 
     let apiKey: String
     let endpoint: String
@@ -865,24 +865,31 @@ enum TranslationSettingsStore {
     private static let apiKeyDefaultsKey = "translationAPIKey"
     private static let endpointDefaultsKey = "translationAPIEndpoint"
     private static let modelDefaultsKey = "translationAPIModel"
-    private static let legacySuiteName = "com.unity3d.UnityEditor5.x"
+    private static let migrationVersionDefaultsKey = "translationAPIMigrationVersion"
+    static let currentMigrationVersion = "gemini-helium-v1"
+
+    /// One-time forced migration on upgrade: switches existing users' saved OpenAI/legacy
+    /// endpoint & model to Winky Gemini (`gemini-helium`) while keeping their personal API Key intact.
+    static func migrateIfNeeded(defaults: UserDefaults = .standard) {
+        guard defaults.string(forKey: migrationVersionDefaultsKey) != currentMigrationVersion else { return }
+        defaults.set(TranslationAPIConfiguration.defaultEndpoint, forKey: endpointDefaultsKey)
+        defaults.set(TranslationAPIConfiguration.defaultModel, forKey: modelDefaultsKey)
+        defaults.set(currentMigrationVersion, forKey: migrationVersionDefaultsKey)
+    }
 
     static func load(defaults: UserDefaults = .standard) -> TranslationAPIConfiguration {
-        let legacyDefaults = UserDefaults(suiteName: legacySuiteName)
+        migrateIfNeeded(defaults: defaults)
         // The API key belongs to this app and must be entered by each user.
-        // Keep the legacy suite only for non-sensitive endpoint/model defaults;
-        // never read or fall back to TCST's LanguageTool key.
+        // Never read or fall back to TCST's LanguageTool key or legacy OpenAI defaults.
         let ownKey = defaults.string(forKey: apiKeyDefaultsKey).map(stripWhitespace)
         let endpoint = defaults.string(forKey: endpointDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let legacyEndpoint = legacyDefaults?.string(forKey: "LanguageTool_ApiUrl")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = defaults.string(forKey: modelDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let legacyModel = legacyDefaults?.string(forKey: "LanguageTool_Model")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let apiKey = ownKey ?? ""
         let keySource = apiKey.isEmpty ? "未配置" : "本机设置"
         return TranslationAPIConfiguration(
             apiKey: apiKey,
-            endpoint: endpoint?.isEmpty == false ? endpoint! : (legacyEndpoint?.isEmpty == false ? legacyEndpoint! : TranslationAPIConfiguration.defaultEndpoint),
-            model: model?.isEmpty == false ? model! : (legacyModel?.isEmpty == false ? legacyModel! : TranslationAPIConfiguration.defaultModel),
+            endpoint: endpoint?.isEmpty == false ? endpoint! : TranslationAPIConfiguration.defaultEndpoint,
+            model: model?.isEmpty == false ? model! : TranslationAPIConfiguration.defaultModel,
             keySourceDescription: keySource
         )
     }
@@ -900,6 +907,7 @@ enum TranslationSettingsStore {
         if !cleanKey.isEmpty { defaults.set(cleanKey, forKey: apiKeyDefaultsKey) }
         defaults.set(cleanEndpoint, forKey: endpointDefaultsKey)
         defaults.set(cleanModel, forKey: modelDefaultsKey)
+        defaults.set(currentMigrationVersion, forKey: migrationVersionDefaultsKey)
     }
 
     private static func stripWhitespace(_ value: String) -> String {
@@ -918,10 +926,47 @@ enum TranslationClient {
 
     private struct ChatResponse: Decodable {
         struct Choice: Decodable {
-            struct Message: Decodable { let content: String }
+            struct Message: Decodable { let content: String? }
             let message: Message
         }
         let choices: [Choice]
+    }
+
+    private struct GeminiGenerateRequest: Encodable {
+        struct Content: Encodable {
+            struct Part: Encodable { let text: String }
+            let role: String
+            let parts: [Part]
+        }
+        struct GenerationConfig: Encodable { let temperature: Double }
+        let contents: [Content]
+        let generationConfig: GenerationConfig
+    }
+
+    private struct GeminiGenerateResponse: Decodable {
+        struct Candidate: Decodable {
+            struct Content: Decodable {
+                struct Part: Decodable {
+                    let text: String?
+                    let thought: Bool?
+                }
+                let parts: [Part]?
+            }
+            let content: Content?
+        }
+        let candidates: [Candidate]?
+    }
+
+    /// Winky's Gemini OpenAI-compatible `/chat/completions` proxy routes via Vertex and requires
+    /// `<publisher>/<model>` (e.g. `google/gemini-helium`), while allowing users to enter `gemini-helium`.
+    static func resolvedOpenAIModel(endpoint: String, model: String) -> String {
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let requiresGooglePrefix = lowerEndpoint.contains("/gemini/") && lowerEndpoint.contains("/chat/completions")
+        if requiresGooglePrefix && !cleanModel.contains("/") && !cleanModel.isEmpty {
+            return "google/\(cleanModel)"
+        }
+        return cleanModel
     }
 
     static func translate(
@@ -975,34 +1020,83 @@ enum TranslationClient {
         guard let url = URL(string: configuration.endpoint) else {
             throw TranslationSettingsError(message: "API URL 无效。")
         }
-        let modelName = configuration.model.lowercased()
-        let disallowsTemperature = modelName.hasPrefix("gpt-5") || modelName.hasPrefix("o1") || modelName.hasPrefix("o3") || modelName.hasPrefix("o4")
-        let body = ChatRequest(
-            model: configuration.model,
-            messages: [.init(role: "user", content: prompt)],
-            temperature: disallowsTemperature ? nil : 0.3
-        )
+        let isNativeGemini = configuration.endpoint.lowercased().contains(":generatecontent")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 120
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONEncoder().encode(body)
+
+        if isNativeGemini {
+            request.setValue(configuration.apiKey, forHTTPHeaderField: "x-goog-api-key")
+            let body = GeminiGenerateRequest(
+                contents: [.init(role: "user", parts: [.init(text: prompt)])],
+                generationConfig: .init(temperature: 0.3)
+            )
+            request.httpBody = try JSONEncoder().encode(body)
+        } else {
+            let wireModel = resolvedOpenAIModel(endpoint: configuration.endpoint, model: configuration.model)
+            let modelName = wireModel.lowercased()
+            let disallowsTemperature = modelName.hasPrefix("gpt-5") || modelName.hasPrefix("o1") || modelName.hasPrefix("o3") || modelName.hasPrefix("o4")
+            let body = ChatRequest(
+                model: wireModel,
+                messages: [.init(role: "user", content: prompt)],
+                temperature: disallowsTemperature ? nil : 0.3
+            )
+            request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
+            request.httpBody = try JSONEncoder().encode(body)
+        }
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw TranslationSettingsError(message: "翻译服务未返回有效响应。")
         }
         guard (200...299).contains(httpResponse.statusCode) else {
+            let detail = extractErrorMessage(from: data)
+            if let detail, !detail.isEmpty {
+                throw TranslationSettingsError(message: "翻译服务请求失败（HTTP \(httpResponse.statusCode)：\(detail)）。")
+            }
             throw TranslationSettingsError(message: "翻译服务请求失败（HTTP \(httpResponse.statusCode)）。")
         }
-        guard let parsed = try? JSONDecoder().decode(ChatResponse.self, from: data),
-              let content = parsed.choices.first?.message.content,
-              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            throw TranslationSettingsError(message: "翻译服务响应格式无法识别。")
+
+        if isNativeGemini {
+            guard let parsed = try? JSONDecoder().decode(GeminiGenerateResponse.self, from: data),
+                  let parts = parsed.candidates?.first?.content?.parts else {
+                throw TranslationSettingsError(message: "翻译服务响应格式无法识别。")
+            }
+            let content = parts
+                .filter { $0.thought != true }
+                .compactMap(\.text)
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty else {
+                throw TranslationSettingsError(message: "翻译服务响应格式无法识别。")
+            }
+            return content
+        } else {
+            guard let parsed = try? JSONDecoder().decode(ChatResponse.self, from: data),
+                  let content = parsed.choices.first?.message.content,
+                  !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                throw TranslationSettingsError(message: "翻译服务响应格式无法识别。")
+            }
+            return content
         }
-        return content
+    }
+
+    private static func extractErrorMessage(from data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        if let dict = obj as? [String: Any],
+           let err = dict["error"] as? [String: Any],
+           let msg = err["message"] as? String {
+            return String(msg.prefix(160))
+        }
+        if let arr = obj as? [[String: Any]],
+           let first = arr.first,
+           let err = first["error"] as? [String: Any],
+           let msg = err["message"] as? String {
+            return String(msg.prefix(160))
+        }
+        return nil
     }
 
     private static func translationPrompt(
@@ -1123,6 +1217,7 @@ final class LanguageBrowserViewModel: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        TranslationSettingsStore.migrateIfNeeded(defaults: defaults)
         selectedProjectID = defaults.string(forKey: Self.selectedLanguageProjectDefaultsKey)
     }
 
@@ -1637,6 +1732,13 @@ final class TranslationSettingsViewModel: ObservableObject {
         }
     }
 
+    func resetToDefault() {
+        endpoint = TranslationAPIConfiguration.defaultEndpoint
+        modelName = TranslationAPIConfiguration.defaultModel
+        message = nil
+        errorMessage = nil
+    }
+
     func testConnection() {
         do {
             try save()
@@ -1647,7 +1749,7 @@ final class TranslationSettingsViewModel: ObservableObject {
                 do {
                     try await TranslationClient.test(configuration: configuration)
                     self?.isTesting = false
-                    self?.message = "连接成功。"
+                    self?.message = "连接成功（模型：\(configuration.model)）。"
                 } catch {
                     self?.isTesting = false
                     self?.errorMessage = "连接失败：\(error.localizedDescription)"
@@ -1692,6 +1794,8 @@ struct TranslationSettingsView: View {
 
             HStack {
                 Button("关闭") { dismiss() }
+                Button("恢复默认 (gemini-helium)") { model.resetToDefault() }
+                    .disabled(model.isTesting)
                 Spacer()
                 Button(model.isTesting ? "检测中…" : "检测连接") { model.testConnection() }
                     .disabled(model.isTesting)

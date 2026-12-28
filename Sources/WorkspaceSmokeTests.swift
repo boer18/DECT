@@ -264,6 +264,26 @@ enum WorkspaceSmokeTests {
         }
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        // 1. Existing users on old OpenAI / gpt-5.6-luna settings must be forcibly migrated to gemini-helium
+        // while keeping their personal API Key intact.
+        defaults.set("existing-lumos-key-999", forKey: "translationAPIKey")
+        defaults.set("https://lumos.diandian.info/winky/openai/v1/chat/completions", forKey: "translationAPIEndpoint")
+        defaults.set("gpt-5.6-luna", forKey: "translationAPIModel")
+        let migrated = TranslationSettingsStore.load(defaults: defaults)
+        try require(migrated.endpoint == TranslationAPIConfiguration.defaultEndpoint
+                    && migrated.model == "gemini-helium"
+                    && migrated.apiKey == "existing-lumos-key-999",
+                    "旧版 OpenAI 配置未能强制迁移到 gemini-helium 或丢失了 API Key")
+
+        // 2. Verify Winky Gemini OpenAI-compat model name resolution (`gemini-helium` -> `google/gemini-helium`).
+        try require(TranslationClient.resolvedOpenAIModel(endpoint: TranslationAPIConfiguration.defaultEndpoint, model: "gemini-helium") == "google/gemini-helium",
+                    "Winky Gemini 端点未自动补齐 google/ 前缀")
+        try require(TranslationClient.resolvedOpenAIModel(endpoint: TranslationAPIConfiguration.defaultEndpoint, model: "google/gemini-helium") == "google/gemini-helium",
+                    "已有 google/ 前缀时不应重复拼接")
+        try require(TranslationClient.resolvedOpenAIModel(endpoint: "https://lumos.diandian.info/winky/openai/v1/chat/completions", model: "gpt-4o") == "gpt-4o",
+                    "OpenAI 端点不应误加 google/ 前缀")
+
+        // 3. Explicit save / reload / preserve-key behavior after migration.
         try TranslationSettingsStore.save(
             apiKeyInput: "  smoke-api-key-123  ",
             endpoint: "https://example.invalid/v1/chat/completions",
@@ -280,7 +300,8 @@ enum WorkspaceSmokeTests {
             throw WorkspaceError(message: "无法重新打开翻译设置 smoke suite")
         }
         let reloaded = TranslationSettingsStore.load(defaults: reloadedDefaults)
-        try require(reloaded.apiKey == "smoke-api-key-123", "API Key 重载后没有保留")
+        try require(reloaded.apiKey == "smoke-api-key-123" && reloaded.model == "smoke-model",
+                    "API Key 或自定义模型重载后没有保留")
         try TranslationSettingsStore.save(
             apiKeyInput: "",
             endpoint: reloaded.endpoint,
@@ -289,7 +310,7 @@ enum WorkspaceSmokeTests {
         )
         try require(TranslationSettingsStore.load(defaults: reloadedDefaults).apiKey == "smoke-api-key-123",
                     "保存其他设置时错误清空了已有 API Key")
-        print("翻译 API Key 普通本机设置写入、重载和留空保留通过；未访问钥匙串。")
+        print("翻译 API 强制迁移至 gemini-helium、模型路由解析、本机设置写入重载与留空保留全部通过。")
     }
 
     @MainActor static func gridGeometry() throws {
