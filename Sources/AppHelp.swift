@@ -67,6 +67,25 @@ enum AppHelpContent {
             ]
         ),
         AppHelpTopic(
+            id: "schedule",
+            title: "活动排期",
+            icon: "calendar.day.timeline.left",
+            summary: "当当前项目包含 TbOldActivity / TbActivity / TbBattlePass / TbCollectionCardSeason 等活动时间轴配置表时，自动显示横向甘特图排期工作区。",
+            blocks: [
+                AppHelpBlock("查看与对照", bullets: [
+                    "按真实配置表推演卡牌赛季、BattlePass、新框架活动、季节/一次性活动、周期循环、常驻（∞）与周循环活动，支持在主表（IAP）与 IAA 变体间切换。",
+                    "顶部提供美国节假日对照带与快捷跳转菜单，底部显示大活动日并发热力条，辅助检查排期冲突。",
+                    "可通过工具栏第二行快速切换「仅看本窗口」「隐藏已结束」「显示期号」「常驻」「周循环」「延长期」以及「屏蔽管理」（仅本机隐藏，不修改原表）。"
+                ]),
+                AppHelpBlock("拖拽与编辑", bullets: [
+                    "单击任意一期排期条即可高亮选中并在右侧编辑详情；再次点击已选中条、点击空白处或按 Esc 取消选中。",
+                    "拖动排期条中部可平移日期，拖动左右边缘可调整持续天数；右键菜单支持快捷设时长、平移、拆出单期、复制新一期、设为常驻或删除。",
+                    "左侧轨道支持拖动或使用上下按钮自由调整上下排序，仅保存为本机视图偏好，不修改表内 ID；点「恢复ID排序」可一键还原。"
+                ]),
+                AppHelpBlock("写回配置表", text: "改动过且尚未写回的排期会以醒目的橙色斜纹与左侧「已改」标签提示，支持 ⌘Z / ⇧⌘Z 撤销重做。点击右上角「写回表」（⌘S）可将增删改原子写回原 Excel 文件，保留原有格式与公式；导表或退出前若有未写回修改会先提示。")
+            ]
+        ),
+        AppHelpTopic(
             id: "tables",
             title: "浏览配置表",
             icon: "tablecells",

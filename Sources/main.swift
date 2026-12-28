@@ -3084,6 +3084,11 @@ struct LanguageReaderSmokeTest {
             catch { fputs("音频回归失败：\(error.localizedDescription)\n", stderr); Foundation.exit(1) }
             return
         }
+        if paths.first == "--schedule-smoke" {
+            do { try ActivityScheduleSmokeTests.run(projectPaths: Array(paths.dropFirst())) }
+            catch { fputs("活动排期回归失败：\(error.localizedDescription)\n", stderr); Foundation.exit(1) }
+            return
+        }
         if paths.first == "--project-presentation-smoke" {
             do { try ProjectPresentationSmokeTests.run() }
             catch { fputs("项目显示设置回归失败：\(error.localizedDescription)\n", stderr); Foundation.exit(1) }

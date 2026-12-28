@@ -485,6 +485,7 @@ struct WorkspaceRootView: View {
     @StateObject private var workspace = TableWorkspaceModel()
     @StateObject private var comparison = FolderComparisonModel()
     @StateObject private var audio = AudioWorkspaceModel()
+    @StateObject private var schedule = ActivityScheduleViewModel()
     @StateObject private var cloud = GitLabCloudModel()
     @State private var audioDropTargeted = false
     @AppStorage("workspaceSection") private var section = "tables"
@@ -494,12 +495,16 @@ struct WorkspaceRootView: View {
         let ready: Bool
     }
 
+    private var scheduleAvailable: Bool {
+        cloud.selectedProject == nil && ActivityScheduleResolver.resolve(exporter.selectedProject) != nil
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 Label("表格工具", systemImage: "square.grid.3x3.fill").font(.headline).foregroundStyle(.tint)
-                WorkspaceSectionPicker(selection: $section, cloudSelected: cloud.selectedProject != nil)
-                    .frame(width: 465, height: 24)
+                WorkspaceSectionPicker(selection: $section, cloudSelected: cloud.selectedProject != nil, scheduleAvailable: scheduleAvailable)
+                    .frame(width: scheduleAvailable ? 554 : 465, height: 24)
                 Spacer()
                 Menu {
                     Button("选择 Project 目录…") { exporter.chooseScanRoot() }
@@ -521,7 +526,7 @@ struct WorkspaceRootView: View {
                 HStack(spacing: 8) {
                     Button { exportCurrent() } label: {
                         Label(exporter.isExporting ? "正在导表…" : "导表", systemImage: "play.fill")
-                    }.buttonStyle(.borderedProminent).disabled(cloud.selectedProject != nil || exporter.selectedProject == nil || exporter.isExporting || language.isBusy || workspace.isBusy)
+                    }.buttonStyle(.borderedProminent).disabled(cloud.selectedProject != nil || exporter.selectedProject == nil || exporter.isExporting || language.isBusy || workspace.isBusy || schedule.isWriting)
                         .controlSize(.regular).frame(height: exportButtonHeight)
                         .keyboardShortcut(.return, modifiers: .command)
                     let frameworkAvailable = exporter.selectedProject.flatMap(ProjectConfigurationResolver.frameworkLayout(in:)) != nil
@@ -592,17 +597,20 @@ struct WorkspaceRootView: View {
         }
         .task {
             exporter.start()
-            updater.mayRestart = { !workspace.hasPendingChanges && !workspace.isBusy && !exporter.isExporting && !language.isBusy && language.pendingChangeCount == 0 && !comparison.isRunning && !audio.isWriting }
+            updater.mayRestart = { !workspace.hasPendingChanges && !workspace.isBusy && !exporter.isExporting && !language.isBusy && language.pendingChangeCount == 0 && !comparison.isRunning && !audio.isWriting && !schedule.hasPendingChanges && !schedule.isWriting }
             updater.start()
-            WorkspaceApplicationDelegate.hasUnsavedWork = { workspace.hasPendingChanges || workspace.isBusy || exporter.isExporting || language.isBusy || language.pendingChangeCount > 0 || comparison.isRunning || audio.isWriting || updater.busy }
+            WorkspaceApplicationDelegate.hasUnsavedWork = { workspace.hasPendingChanges || workspace.isBusy || exporter.isExporting || language.isBusy || language.pendingChangeCount > 0 || comparison.isRunning || audio.isWriting || schedule.hasPendingChanges || schedule.isWriting || updater.busy }
             await cloud.restore()
+        }
+        .onChange(of: scheduleAvailable) { _, available in
+            if !available && section == "schedule" { section = "tables" }
         }
         .task(id: LocalInventory(projects: exporter.projects.map(\.rootURL), ready: exporter.hasScanned)) {
             await cloud.setLocalProjects(exporter.projects, ready: exporter.hasScanned)
         }
     }
 
-    private var projectActionsDisabled: Bool { exporter.isExporting || language.isBusy || audio.isWriting }
+    private var projectActionsDisabled: Bool { exporter.isExporting || language.isBusy || audio.isWriting || schedule.isWriting }
 
     private var localProjectBar: some View {
         let selection = cloud.selectedProject == nil ? exporter.selectedProject?.id : nil
@@ -740,6 +748,11 @@ struct WorkspaceRootView: View {
                         exportAction: { runExport($0, kind: $1) }, model: language)
                 case "audio":
                     AudioWorkspaceView(project: exporter.selectedProject, projects: exporter.projects, model: audio)
+                case "schedule":
+                    ActivityScheduleWorkspaceView(project: exporter.selectedProject, model: schedule) { url, label in
+                        workspace.openFile(url, label: label)
+                        section = "tables"
+                    }
                 default: ExportLogWorkspace(model: exporter)
                 }
     }
@@ -791,16 +804,23 @@ struct WorkspaceRootView: View {
         runExport(project, kind: .game)
     }
     private func runExport(_ project: ExportProject, kind: TableExportKind) {
-        guard cloud.selectedProject == nil, !exporter.isExporting, !workspace.isBusy, !language.isBusy else { return }
+        guard cloud.selectedProject == nil, !exporter.isExporting, !workspace.isBusy, !language.isBusy, !schedule.isWriting else { return }
         let framework = kind == .framework ? ProjectConfigurationResolver.frameworkLayout(in: project) : nil
         guard kind != .framework || framework != nil else { return }
-        let finish = { workspace.saveProject(project, dataRoot: framework?.dataRootURL) {
-            exporter.export(project: project, kind: kind); section = "export"
-        } }
-        if language.selectedProjectID == project.id && language.selectedWorkbookKind.exportKind == kind && language.pendingChangeCount > 0 {
-            language.savePendingChanges(afterSave: finish)
+        let afterSchedule = {
+            let finish = { workspace.saveProject(project, dataRoot: framework?.dataRootURL) {
+                exporter.export(project: project, kind: kind); section = "export"
+            } }
+            if language.selectedProjectID == project.id && language.selectedWorkbookKind.exportKind == kind && language.pendingChangeCount > 0 {
+                language.savePendingChanges(afterSave: finish)
+            }
+            else { finish() }
         }
-        else { finish() }
+        if kind == .game && schedule.loadedProjectID == project.id && schedule.hasPendingChanges {
+            schedule.save(afterSave: afterSchedule)
+        } else {
+            afterSchedule()
+        }
     }
 }
 
@@ -916,37 +936,58 @@ private struct WorkspaceProjectTab<Icon: View>: View {
 private struct WorkspaceSectionPicker: NSViewRepresentable {
     @Binding var selection: String
     let cloudSelected: Bool
+    let scheduleAvailable: Bool
 
-    static let sections = ["tables", "compare", "language", "audio", "export"]
+    static let baseSections = ["tables", "compare", "language", "audio", "export"]
+    static let scheduleSections = ["tables", "schedule", "compare", "language", "audio", "export"]
+    static let baseLabels = ["配置表", "表格对比", "多语言", "音频", "导表日志"]
+    static let scheduleLabels = ["配置表", "活动排期", "表格对比", "多语言", "音频", "导表日志"]
     static let cloudSections: Set<String> = ["tables", "compare", "audio"]
 
-    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
+    private var activeSections: [String] { scheduleAvailable ? Self.scheduleSections : Self.baseSections }
+    private var activeLabels: [String] { scheduleAvailable ? Self.scheduleLabels : Self.baseLabels }
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection, sections: activeSections) }
 
     func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl(labels: ["配置表", "表格对比", "多语言", "音频", "导表日志"],
+        let control = NSSegmentedControl(labels: activeLabels,
                                          trackingMode: .selectOne, target: context.coordinator,
                                          action: #selector(Coordinator.selectSegment(_:)))
-        for index in Self.sections.indices { control.setWidth(89, forSegment: index) }
+        for index in activeSections.indices { control.setWidth(89, forSegment: index) }
         control.setAccessibilityLabel("工作区")
         return control
     }
 
     func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        let sections = activeSections
+        let labels = activeLabels
         context.coordinator.selection = $selection
-        for (index, section) in Self.sections.enumerated() {
+        context.coordinator.sections = sections
+        if control.segmentCount != sections.count {
+            control.segmentCount = sections.count
+            for (index, label) in labels.enumerated() {
+                control.setLabel(label, forSegment: index)
+                control.setWidth(89, forSegment: index)
+            }
+        }
+        for (index, section) in sections.enumerated() {
             control.setEnabled(!cloudSelected || Self.cloudSections.contains(section), forSegment: index)
         }
-        control.selectedSegment = Self.sections.firstIndex(of: selection) ?? 0
+        control.selectedSegment = sections.firstIndex(of: selection) ?? 0
     }
 
     final class Coordinator: NSObject {
         var selection: Binding<String>
-        init(selection: Binding<String>) { self.selection = selection }
+        var sections: [String]
+        init(selection: Binding<String>, sections: [String]) {
+            self.selection = selection
+            self.sections = sections
+        }
 
         @objc func selectSegment(_ sender: NSSegmentedControl) {
-            guard WorkspaceSectionPicker.sections.indices.contains(sender.selectedSegment),
+            guard sections.indices.contains(sender.selectedSegment),
                   sender.isEnabled(forSegment: sender.selectedSegment) else { return }
-            selection.wrappedValue = WorkspaceSectionPicker.sections[sender.selectedSegment]
+            selection.wrappedValue = sections[sender.selectedSegment]
         }
     }
 }
