@@ -1150,11 +1150,11 @@ struct ActivityScheduleWorkspaceView: View {
     @StateObject private var scrollSync = VerticalScrollSync()
 
     // Generous, comfortable sizing for effortless reading
-    private let sidebarWidth: CGFloat = 286
-    private let headerHeight: CGFloat = 62
-    private let holidayBandHeight: CGFloat = 44
-    private let laneHeight: CGFloat = 48
-    private let footerHeight: CGFloat = 34
+    private let sidebarWidth: CGFloat = 298
+    private let headerHeight: CGFloat = 66
+    private let holidayBandHeight: CGFloat = 48
+    private let laneHeight: CGFloat = 50
+    private let footerHeight: CGFloat = 36
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1187,9 +1187,13 @@ struct ActivityScheduleWorkspaceView: View {
             }
 
             if model.isLoading {
-                ProgressView("正在读取活动排期配置表…")
-                    .font(.system(size: 14))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 10) {
+                    ProgressView().controlSize(.regular)
+                    Text("正在读取活动排期配置表…")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else if model.layout == nil {
                 ContentUnavailableView(
                     "当前项目未识别到活动排期表",
@@ -1210,11 +1214,9 @@ struct ActivityScheduleWorkspaceView: View {
                             model: model,
                             openTableFile: openTableFile
                         )
-                        .frame(width: 288)
+                        .frame(width: 310)
                         .frame(maxHeight: .infinity)
-                        .background {
-                            MacOSVibrantBackdrop(material: .sidebar, blendingMode: .withinWindow)
-                        }
+                        .background(Color(nsColor: .textBackgroundColor))
                     }
                 }
             }
@@ -1263,7 +1265,7 @@ struct ActivityScheduleWorkspaceView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 154)
+                    .frame(width: 170)
                 }
 
                 // Date navigation
@@ -1287,13 +1289,13 @@ struct ActivityScheduleWorkspaceView: View {
                     Text("全年").tag(365)
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 168)
+                .frame(width: 186)
 
                 // Column width zoom
-                HStack(spacing: 4) {
-                    Image(systemName: "minus.magnifyingglass").font(.system(size: 11)).foregroundStyle(.secondary)
-                    Slider(value: $model.dayWidth, in: 16...48, step: 2).frame(width: 88)
-                    Image(systemName: "plus.magnifyingglass").font(.system(size: 11)).foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    Image(systemName: "minus.magnifyingglass").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    Slider(value: $model.dayWidth, in: 16...48, step: 2).frame(width: 92)
+                    Image(systemName: "plus.magnifyingglass").font(.system(size: 12.5)).foregroundStyle(.secondary)
                 }.help("缩放每日列宽")
 
                 Spacer(minLength: 8)
@@ -1355,15 +1357,16 @@ struct ActivityScheduleWorkspaceView: View {
                     }
                 }
             }
+            .font(.system(size: 12.5, weight: .medium))
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.vertical, 9)
 
             Divider().opacity(0.45)
 
             // Row 2: Search, Display Toggles & Shield Manager
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 GlassSearchField(placeholder: "筛选活动名 / ID", text: $model.searchText)
-                    .frame(width: 176)
+                    .frame(width: 196)
 
                 Toggle("仅看本窗口", isOn: $model.hideOutsideWindow).toggleStyle(.checkbox)
                     .help("隐藏在当前时间窗口内无排期的轨道（搜索时自动显示匹配项）")
@@ -1390,11 +1393,11 @@ struct ActivityScheduleWorkspaceView: View {
                 }
                 .help("勾选屏蔽已停用或暂不关注的活动（仅本地隐藏，不改配置表）")
             }
+            .font(.system(size: 13))
             .padding(.horizontal, 14)
-            .padding(.vertical, 7)
+            .padding(.vertical, 8)
         }
-        .controlSize(.small)
-        .background(.bar)
+        .background(Color.primary.opacity(0.022))
     }
 
     private func banner(text: String, color: Color, icon: String, dismiss: @escaping () -> Void) -> some View {
@@ -1421,11 +1424,11 @@ struct ActivityScheduleWorkspaceView: View {
                 HStack(spacing: 6) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("活动 / 赛季轨道")
-                            .font(.system(size: 13.5, weight: .bold))
+                            .font(.system(size: 14.5, weight: .bold))
                         Text(proj.hiddenOutsideWindowCount > 0
                              ? "显示 \(proj.lanes.count) 行 · 窗外藏 \(proj.hiddenOutsideWindowCount) 行"
                              : "共 \(proj.lanes.count) 行 · 拖左侧可调序")
-                            .font(.system(size: 11))
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)
@@ -1433,7 +1436,7 @@ struct ActivityScheduleWorkspaceView: View {
                         model.resetLaneOrderToID()
                     } label: {
                         Label("恢复ID排序", systemImage: "arrow.up.arrow.down.circle")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                     }
                     .controlSize(.small)
                     .dectGlassButton(prominent: false, tint: model.hasCustomLaneOrder ? .orange : nil)
@@ -1449,7 +1452,7 @@ struct ActivityScheduleWorkspaceView: View {
                 // Left header for US Holiday Reference Band + Quick Jump Dropdown
                 HStack(spacing: 6) {
                     Text("🇺🇸 美国节假日")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(Color(red: 0.72, green: 0.44, blue: 0.04))
                     Spacer()
                     Menu {
@@ -1460,7 +1463,7 @@ struct ActivityScheduleWorkspaceView: View {
                         }
                     } label: {
                         Text("跳转节日")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 12.5, weight: .medium))
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
@@ -1524,13 +1527,13 @@ struct ActivityScheduleWorkspaceView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: proj.conflictDaysCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.shield.fill")
-                            .font(.system(size: 12))
+                            .font(.system(size: 13))
                             .foregroundStyle(proj.conflictDaysCount > 0 ? .red : .green)
                         Text("大活动日并发")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 13, weight: .semibold))
                         Spacer()
                         Text(proj.conflictDaysCount > 0 ? "拥挤 \(proj.conflictDaysCount)天 · 峰\(proj.maxDailyConcurrency)" : "峰值 \(proj.maxDailyConcurrency)")
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 12.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(proj.maxDailyConcurrency >= 3 ? Color.red : Color.secondary)
                     }
                     .padding(.horizontal, 10)
@@ -1627,7 +1630,7 @@ struct ActivityScheduleWorkspaceView: View {
                     itemID: item.id,
                     isBefore: isBefore,
                     text: text,
-                    rect: CGRect(x: 12, y: (laneHeight - 26) / 2, width: 280, height: 26)
+                    rect: CGRect(x: 12, y: (laneHeight - 28) / 2, width: 304, height: 28)
                 )
             }
             return GanttLaneDrawModel(
@@ -1857,44 +1860,44 @@ private struct LeftLaneCellView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     Text(lane.title)
-                        .font(.system(size: 13.5, weight: isSelected || lane.isModified ? .bold : .semibold))
+                        .font(.system(size: 14, weight: isSelected || lane.isModified ? .bold : .semibold))
                         .foregroundStyle(lane.isRetired ? .secondary : .primary)
                         .lineLimit(1)
                     if lane.isModified {
                         Text("已改")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 11.5, weight: .bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 5.5)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
                             .background(Color.orange, in: Capsule())
                             .help("该排期有尚未写回配置表的改动")
                     }
                     if lane.group == .permanent {
                         Text("∞ 常驻")
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.system(size: 11.5, weight: .bold))
                             .foregroundStyle(accent)
-                            .padding(.horizontal, 5.5)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
                             .background(accent.opacity(0.15), in: Capsule())
                     }
                     if lane.isRetired {
                         Text("已停")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
                             .background(Color.secondary.opacity(0.15), in: Capsule())
                     }
                 }
                 HStack(spacing: 5) {
                     Text(lane.badge)
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(accent)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 3.5))
                     Text(lane.subtitle)
-                        .font(.system(size: 12))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -2151,7 +2154,7 @@ private struct ScheduleInspectorPanel: View {
 
                 // Basic Info Card
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("基础信息").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
+                    Text("基础信息").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
                     labeledField("ID") {
                         TextField("ID", text: binding(item, \.configID)).textFieldStyle(.roundedBorder)
                     }
@@ -2169,29 +2172,29 @@ private struct ScheduleInspectorPanel: View {
                         }
                     }
                 }
-                .dectGroupedCard(cornerRadius: 10, padding: 11)
+                .dectGroupedCard(cornerRadius: 10, padding: 12)
 
                 // Schedule Dates & Duration Card
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("排期时间").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
+                    Text("排期时间").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
 
                     if item.tableKind == .oldActivity && !item.startWeekdays.isEmpty {
-                        Text("每周开启日").font(.system(size: 12))
+                        Text("每周开启日").font(.system(size: 13))
                         weekdayPicker(item)
                         HStack {
-                            Text("单次天数").font(.system(size: 12)).frame(width: 60, alignment: .leading)
+                            Text("单次天数").font(.system(size: 13)).frame(width: 64, alignment: .leading)
                             Stepper(value: Binding(
                                 get: { item.effectiveDurationDays },
                                 set: { model.setDuration(item.id, days: $0) }
                             ), in: 1...7) {
                                 Text("\(item.effectiveDurationDays) 天 (\(item.effectiveDurationDays * 24)h)")
-                                    .font(.system(size: 12, design: .monospaced))
+                                    .font(.system(size: 13, design: .monospaced))
                             }
                         }
                     } else {
                         // Start Date
                         HStack {
-                            Text("开始日期").font(.system(size: 12)).frame(width: 60, alignment: .leading)
+                            Text("开始日期").font(.system(size: 13)).frame(width: 64, alignment: .leading)
                             DatePicker(
                                 "",
                                 selection: Binding(
@@ -2215,11 +2218,13 @@ private struct ScheduleInspectorPanel: View {
 
                         // Quick shift
                         HStack(spacing: 4) {
-                            Text("平移").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 60, alignment: .leading)
+                            Text("平移").font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
                             ForEach([-7, -1, 1, 7], id: \.self) { delta in
                                 Button(delta > 0 ? "+\(delta)天" : "\(delta)天") {
                                     model.moveItem(item.id, byDays: delta)
-                                }.controlSize(.small)
+                                }
+                                .font(.system(size: 12))
+                                .controlSize(.small)
                             }
                         }
 
@@ -2233,15 +2238,15 @@ private struct ScheduleInspectorPanel: View {
 
                         if item.isPermanent {
                             HStack(spacing: 6) {
-                                Text("持续模式").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 60, alignment: .leading)
+                                Text("持续模式").font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 64, alignment: .leading)
                                 Text("∞ 常驻（配置 \(item.effectiveDurationDays) 天）")
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(Color(red: 0.16, green: 0.50, blue: 0.58))
                             }
                         } else {
                             // Duration stepper + quick pills
                             HStack {
-                                Text("持续天数").font(.system(size: 12)).frame(width: 60, alignment: .leading)
+                                Text("持续天数").font(.system(size: 13)).frame(width: 64, alignment: .leading)
                                 Stepper(
                                     value: Binding(
                                         get: { item.effectiveDurationDays },
@@ -2250,7 +2255,7 @@ private struct ScheduleInspectorPanel: View {
                                     in: 1...9999
                                 ) {
                                     Text("\(item.effectiveDurationDays) 天\(item.tableKind == .oldActivity ? " (\(item.effectiveDurationDays * 24)h)" : "")")
-                                        .font(.system(size: 12, design: .monospaced))
+                                        .font(.system(size: 13, design: .monospaced))
                                 }
                             }
 
@@ -2258,6 +2263,7 @@ private struct ScheduleInspectorPanel: View {
                                 let presets = (item.tableKind == .battlePass) ? [14, 28, 30, 31] : ((item.tableKind == .cardSeason) ? [28, 42, 56, 60] : [3, 4, 7, 14, 28])
                                 ForEach(presets, id: \.self) { days in
                                     Button("\(days)天") { model.setDuration(item.id, days: days) }
+                                        .font(.system(size: 12))
                                         .controlSize(.small)
                                         .buttonStyle(.bordered)
                                         .tint(item.effectiveDurationDays == days ? .accentColor : .secondary)
@@ -2268,7 +2274,7 @@ private struct ScheduleInspectorPanel: View {
                         // End Date (explicit for BP & CardSeason, optional cap for Old/New Activities)
                         if item.tableKind == .cardSeason || item.tableKind == .battlePass {
                             HStack {
-                                Text("结束日期").font(.system(size: 12)).frame(width: 60, alignment: .leading)
+                                Text("结束日期").font(.system(size: 13)).frame(width: 64, alignment: .leading)
                                 DatePicker(
                                     "",
                                     selection: Binding(
@@ -2315,33 +2321,33 @@ private struct ScheduleInspectorPanel: View {
                     // CD & Extend for Old/New Activities (hidden when permanent)
                     if !item.isPermanent && ((item.tableKind == .oldActivity && item.startWeekdays.isEmpty) || item.tableKind == .newActivity) {
                         HStack {
-                            Text("冷却 CD").font(.system(size: 12)).frame(width: 60, alignment: .leading)
+                            Text("冷却 CD").font(.system(size: 13)).frame(width: 64, alignment: .leading)
                             Stepper(value: binding(item, \.cdDays), in: 0...99999) {
                                 Text(item.cdDays >= 9999 ? "一次性" : "\(item.cdDays) 天")
-                                    .font(.system(size: 12, design: .monospaced))
+                                    .font(.system(size: 13, design: .monospaced))
                             }
                         }
                         HStack(spacing: 4) {
-                            Button("一次性") { updateField(item) { $0.cdDays = 99999 } }.controlSize(.small).buttonStyle(.bordered)
+                            Button("一次性") { updateField(item) { $0.cdDays = 99999 } }.font(.system(size: 12)).controlSize(.small).buttonStyle(.bordered)
                             ForEach([0, 7, 21, 24], id: \.self) { cd in
-                                Button("CD\(cd)") { updateField(item) { $0.cdDays = cd } }.controlSize(.small).buttonStyle(.bordered)
+                                Button("CD\(cd)") { updateField(item) { $0.cdDays = cd } }.font(.system(size: 12)).controlSize(.small).buttonStyle(.bordered)
                             }
                         }
                         HStack {
-                            Text("延长期").font(.system(size: 12)).frame(width: 60, alignment: .leading)
+                            Text("延长期").font(.system(size: 13)).frame(width: 64, alignment: .leading)
                             Stepper(value: binding(item, \.extendDays), in: 0...14) {
                                 Text("\(item.extendDays) 天\(item.tableKind == .oldActivity ? " (\(item.extendDays * 24)h)" : "")")
-                                    .font(.system(size: 12, design: .monospaced))
+                                    .font(.system(size: 13, design: .monospaced))
                             }
                         }
                     }
                 }
-                .dectGroupedCard(cornerRadius: 10, padding: 11)
+                .dectGroupedCard(cornerRadius: 10, padding: 12)
 
                 // Table-specific fields
                 if item.tableKind == .oldActivity || item.tableKind == .newActivity {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("分组与开关").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
+                        Text("分组与开关").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
                         HStack {
                             labeledField("GroupId") {
                                 TextField("0", value: binding(item, \.groupID), format: .number).textFieldStyle(.roundedBorder)
@@ -2358,10 +2364,10 @@ private struct ScheduleInspectorPanel: View {
                             Toggle("强制关闭 (Forbidden)", isOn: binding(item, \.forbidden))
                         }
                     }
-                    .dectGroupedCard(cornerRadius: 10, padding: 11)
+                    .dectGroupedCard(cornerRadius: 10, padding: 12)
                 } else if item.tableKind == .battlePass {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("BattlePass 参数").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
+                        Text("BattlePass 参数").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
                         labeledField("奖励组") { TextField("groupId", text: extraBinding(item, "groupId")).textFieldStyle(.roundedBorder) }
                         labeledField("商品ID") { TextField("productId", text: extraBinding(item, "productId")).textFieldStyle(.roundedBorder) }
                         HStack {
@@ -2369,15 +2375,15 @@ private struct ScheduleInspectorPanel: View {
                             labeledField("宝箱") { TextField("box", text: extraBinding(item, "box")).textFieldStyle(.roundedBorder) }
                         }
                     }
-                    .dectGroupedCard(cornerRadius: 10, padding: 11)
+                    .dectGroupedCard(cornerRadius: 10, padding: 12)
                 } else if item.tableKind == .cardSeason {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("卡牌赛季参数").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
+                        Text("卡牌赛季参数").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
                         labeledField("多语言") { TextField("Name", text: extraBinding(item, "Name")).textFieldStyle(.roundedBorder) }
                         labeledField("轮次Turns") { TextField("15,16", text: extraBinding(item, "Turns")).textFieldStyle(.roundedBorder) }
                         labeledField("图标") { TextField("InfoIcon", text: extraBinding(item, "InfoIcon")).textFieldStyle(.roundedBorder) }
                     }
-                    .dectGroupedCard(cornerRadius: 10, padding: 11)
+                    .dectGroupedCard(cornerRadius: 10, padding: 12)
                 }
 
                 // Actions
@@ -2413,7 +2419,7 @@ private struct ScheduleInspectorPanel: View {
                     .dectGlassButton(prominent: false, tint: .red)
                 }
             }
-            .controlSize(.small)
+            .font(.system(size: 13))
             .padding(14)
         }
         .dectSoftScrollEdges(.vertical)
@@ -2443,7 +2449,7 @@ private struct ScheduleInspectorPanel: View {
 
     private func labeledField<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: 6) {
-            Text(label).font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
+            Text(label).font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 60, alignment: .leading)
             content()
         }
     }
@@ -2541,11 +2547,11 @@ private struct AddScheduleItemSheet: View {
 
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("ID").font(.caption).foregroundStyle(.secondary)
+                        Text("ID").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary)
                         TextField("ID", text: $configID).textFieldStyle(.roundedBorder)
                     }.frame(width: 110)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(kind == .battlePass ? "展示名（自动生成）" : "描述名称 (#des)").font(.caption).foregroundStyle(.secondary)
+                        Text(kind == .battlePass ? "展示名（自动生成）" : "描述名称 (#des)").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary)
                         TextField("例如：情人节甜蜜寻宝", text: $name)
                             .textFieldStyle(.roundedBorder)
                             .disabled(kind == .battlePass)
@@ -2554,7 +2560,7 @@ private struct AddScheduleItemSheet: View {
 
                 if kind == .oldActivity || kind == .newActivity {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("ActivityType").font(.caption).foregroundStyle(.secondary)
+                        Text("ActivityType").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary)
                         TextField("例如：Match / Dig / BakeRoom / Sudoku", text: $activityType).textFieldStyle(.roundedBorder)
                     }
                 }
@@ -2573,7 +2579,7 @@ private struct AddScheduleItemSheet: View {
 
                 if !isPermanent {
                     HStack(spacing: 6) {
-                        Text("常用时长：").font(.caption).foregroundStyle(.secondary)
+                        Text("常用时长：").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary)
                         ForEach([3, 4, 7, 14, 28, 56], id: \.self) { d in
                             Button("\(d)天") { durationDays = d }
                                 .dectGlassButton(prominent: durationDays == d)
@@ -2752,7 +2758,7 @@ private struct ConcurrencyDayDetailSheet: View {
                                 GlassStatusPill(text: entry.lane.group.title)
                             }
                             Text("\(entry.occurrence.startDay.displayYMD) ~ \(entry.item.isPermanent ? "持续开启" : entry.occurrence.endDay.displayYMD) · \(entry.item.tableKind.shortBadge) #\(entry.item.configID)")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.system(size: 12.5)).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button("定位并调整") {

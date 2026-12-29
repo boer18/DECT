@@ -382,19 +382,19 @@ struct TableWorkspaceView: View {
                 if let table = catalog.selectedTable { workspace.preview(table) }
             })) {
                 ForEach(visibleTables) { table in
-                    HStack(spacing: 8) {
-                        GoldenGateSidebarIcon.forTable(name: table.name, relativePath: table.relativeDataPath)
+                    HStack(spacing: 6) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(table.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                            Text(table.name).font(.system(size: 13.5, weight: .medium)).lineLimit(1)
                             if table.relativeDataPath != table.name {
                                 Text(table.relativeDataPath).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
                         Spacer(minLength: 2)
                         if workspace.favorites.contains(table.id) {
-                            Image(systemName: "star.fill").font(.system(size: 11)).foregroundStyle(.orange)
+                            Image(systemName: "star.fill").font(.system(size: 11.5)).foregroundStyle(.orange)
                         }
                     }
+                    .padding(.horizontal, 4)
                     .padding(.vertical, 3)
                     .contentShape(Rectangle())
                     .tag(table.id)
@@ -408,7 +408,7 @@ struct TableWorkspaceView: View {
                     }
                 }
             }
-            .listStyle(.sidebar)
+            .listStyle(.inset)
             .scrollContentBackground(.hidden)
             .dectSoftScrollEdges(.vertical)
             .frame(maxHeight: .infinity)

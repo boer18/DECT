@@ -5253,9 +5253,17 @@ struct GridEditorPane: View {
                 Divider().opacity(0.45)
                 CellGrid(model: model)
             } else if model.isBusy {
-                Spacer(); ProgressView("正在读取表格…"); Spacer()
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.regular)
+                    Text("正在读取表格…")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else {
                 ContentUnavailableView("选择一张表", systemImage: "tablecells", description: Text("从左侧选择表格，或打开另一项目的同名表并排编辑。"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if let message = model.message {
                 Divider().opacity(0.38)

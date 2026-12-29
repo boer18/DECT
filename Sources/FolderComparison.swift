@@ -1555,15 +1555,16 @@ struct FolderComparisonView: View {
                                         .foregroundStyle(.green)
                                 }
                             }
+                            .padding(.horizontal, 4)
                             .padding(.vertical, 3)
                             .tag(file.id)
                         }
                     }
-                    .listStyle(.sidebar)
+                    .listStyle(.inset)
                     .scrollContentBackground(.hidden)
                     .dectSoftScrollEdges(.vertical)
                 }
-                .background(Color.primary.opacity(0.02))
+                .background(Color(nsColor: .textBackgroundColor))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } detail: {
                 detail.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -1759,6 +1760,7 @@ struct FolderComparisonView: View {
                 Divider()
                 if sheetNames.isEmpty {
                     ContentUnavailableView("没有可展示的工作表", systemImage: "tablecells", description: Text(file.note))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let selectedSheet {
                     let projection = model.projection(for: file, sheetName: selectedSheet)
                     ComparisonSheetTableView(
@@ -1778,6 +1780,7 @@ struct FolderComparisonView: View {
             }.padding(14)
         } else {
             ContentUnavailableView(model.sourceMode == .gitHistory ? "Git 历史对比" : "文件夹版本对比", systemImage: "doc.on.doc", description: Text("匹配相对路径，逐张比较全部工作表的数据和公式。选择左侧文件查看差异。"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }

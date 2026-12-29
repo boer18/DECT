@@ -946,8 +946,9 @@ struct LanguageBrowserView: View {
                             .disabled(model.isBusy)
                         }
                     }
-                    .controlSize(.small)
-                    .padding(.vertical, 2)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 2)
                 }
             }
             .dectSoftScrollEdges(.horizontal)
@@ -1014,22 +1015,29 @@ struct LanguageBrowserView: View {
             List(selection: $model.selectedEntryID) {
                 ForEach(model.filteredEntries) { entry in
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.key).font(.system(size: 13, weight: .medium))
+                        Text(entry.key).font(.system(size: 13.5, weight: .medium))
                         Text(previewText(for: entry))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
+                    .padding(.horizontal, 4)
                     .padding(.vertical, 3)
                     .tag(entry.id)
                 }
             }
-            .listStyle(.sidebar)
+            .listStyle(.inset)
             .scrollContentBackground(.hidden)
             .dectSoftScrollEdges(.vertical)
             .overlay {
                 if model.isLoading {
-                    ProgressView("正在读取语言表…")
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.regular)
+                        Text("正在读取语言表…")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 } else if let errorMessage = model.errorMessage, model.workbook == nil {
                     ContentUnavailableView(
                         "无法读取语言表",
@@ -1044,9 +1052,7 @@ struct LanguageBrowserView: View {
                 }
             }
         }
-        .background {
-            MacOSVibrantBackdrop(material: .sidebar, blendingMode: .withinWindow)
-        }
+        .background(Color(nsColor: .textBackgroundColor))
         .frame(minWidth: 290, idealWidth: 330, maxWidth: 390, maxHeight: .infinity)
     }
 

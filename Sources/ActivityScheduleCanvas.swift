@@ -352,7 +352,7 @@ private final class GanttRulerNSView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let w = bounds.width
         let h = bounds.height
-        let monthH: CGFloat = 25
+        let monthH: CGFloat = 27
         let dayTop: CGFloat = monthH + 1
         let dayH = h - dayTop
 
@@ -373,7 +373,7 @@ private final class GanttRulerNSView: NSView {
 
         // 1. Visible month headers
         let monthAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .bold),
+            .font: NSFont.systemFont(ofSize: 14, weight: .bold),
             .foregroundColor: NSColor.labelColor
         ]
         var cursor = firstDay
@@ -406,11 +406,11 @@ private final class GanttRulerNSView: NSView {
         }
 
         // 2. Visible day ticks + numbers + weekdays
-        let dayFontSize: CGFloat = dayWidth >= 24 ? 13 : 11.5
+        let dayFontSize: CGFloat = dayWidth >= 24 ? 13.5 : 12
         let dayRegFont = NSFont.systemFont(ofSize: dayFontSize, weight: .medium)
         let dayBoldFont = NSFont.systemFont(ofSize: dayFontSize, weight: .bold)
-        let wkRegFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-        let wkBoldFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let wkRegFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+        let wkBoldFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
         let centerPara = NSMutableParagraphStyle()
         centerPara.alignment = .center
 
@@ -449,7 +449,7 @@ private final class GanttRulerNSView: NSView {
                     .foregroundColor: color,
                     .paragraphStyle: centerPara
                 ]
-                ("\(dNum)" as NSString).draw(in: CGRect(x: x, y: dayTop + 2, width: dayWidth, height: 15), withAttributes: attrs)
+                ("\(dNum)" as NSString).draw(in: CGRect(x: x, y: dayTop + 2, width: dayWidth, height: 17), withAttributes: attrs)
             }
             if dayWidth >= 20 {
                 let color: NSColor = isToday ? .systemRed : (day.isWeekend ? NSColor.systemOrange.withAlphaComponent(0.9) : .secondaryLabelColor)
@@ -458,7 +458,7 @@ private final class GanttRulerNSView: NSView {
                     .foregroundColor: color,
                     .paragraphStyle: centerPara
                 ]
-                (day.weekdayShortZH as NSString).draw(in: CGRect(x: x, y: dayTop + 17.5, width: dayWidth, height: 14), withAttributes: attrs)
+                (day.weekdayShortZH as NSString).draw(in: CGRect(x: x, y: dayTop + 19, width: dayWidth, height: 16), withAttributes: attrs)
             }
         }
     }
@@ -480,7 +480,7 @@ private final class GanttHolidayNSView: NSView {
         var tooltip: String {
             items.map { "\($0.day.displayYMD)（周\($0.day.weekdayShortZH)）\($0.fullName)" }.joined(separator: "\n")
         }
-        var rect: CGRect { CGRect(x: x, y: row == 0 ? 2 : 22, width: width, height: 18) }
+        var rect: CGRect { CGRect(x: x, y: row == 0 ? 2.5 : 25, width: width, height: 20) }
     }
 
     private var windowStart: ScheduleDay = ScheduleDay.today
@@ -520,7 +520,7 @@ private final class GanttHolidayNSView: NSView {
         }
 
         func estimateW(label: String, isMajor: Bool) -> CGFloat {
-            ceil(CGFloat(label.count) * 11.2 + (isMajor ? 14 : 0) + 14)
+            ceil(CGFloat(label.count) * 12.6 + (isMajor ? 16 : 0) + 16)
         }
 
         var rows: [[PlacedPill]] = [[], []]
@@ -620,24 +620,24 @@ private final class GanttHolidayNSView: NSView {
         let minorStroke = NSColor.secondaryLabelColor.withAlphaComponent(0.28)
         let tickColor = NSColor.systemOrange.withAlphaComponent(0.52)
 
-        let majorFont = NSFont.systemFont(ofSize: 11.5, weight: .bold)
-        let minorFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        let majorFont = NSFont.systemFont(ofSize: 12.5, weight: .bold)
+        let minorFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         let centerPara = NSMutableParagraphStyle()
         centerPara.alignment = .center
         centerPara.lineBreakMode = .byTruncatingTail
 
         for pill in placedPills {
             guard pill.x + pill.width >= visMinX && pill.x <= visMaxX else { continue }
-            let screenRect = CGRect(x: pill.x - scrollOffsetX, y: pill.row == 0 ? 2 : 22, width: pill.width, height: 18)
+            let screenRect = CGRect(x: pill.x - scrollOffsetX, y: pill.row == 0 ? 2.5 : 25, width: pill.width, height: 20)
 
             // Connector ticks pointing to exact holiday date column
             tickColor.setFill()
-            let tickH: CGFloat = pill.row == 0 ? 3 : 22
+            let tickH: CGFloat = pill.row == 0 ? 3 : 25
             for ax in pill.anchorXs {
                 ctx.fill(CGRect(x: ax - scrollOffsetX - 0.5, y: 0, width: 1.5, height: tickH))
             }
 
-            let path = NSBezierPath(roundedRect: screenRect, xRadius: 4.5, yRadius: 4.5)
+            let path = NSBezierPath(roundedRect: screenRect, xRadius: 5, yRadius: 5)
             (pill.isMajor ? majorFill : minorFill).setFill()
             path.fill()
             (pill.isMajor ? majorStroke : minorStroke).setStroke()
@@ -650,7 +650,7 @@ private final class GanttHolidayNSView: NSView {
                 .foregroundColor: pill.isMajor ? majorText : NSColor.secondaryLabelColor,
                 .paragraphStyle: centerPara
             ]
-            (text as NSString).draw(in: CGRect(x: screenRect.minX + 3, y: screenRect.minY + 2, width: screenRect.width - 6, height: 15), withAttributes: attrs)
+            (text as NSString).draw(in: CGRect(x: screenRect.minX + 3, y: screenRect.minY + 2, width: screenRect.width - 6, height: 17), withAttributes: attrs)
         }
     }
 }
@@ -698,8 +698,8 @@ private final class GanttConcurrencyNSView: NSView {
         let greenFill = NSColor.systemGreen.withAlphaComponent(0.34)
         let orangeFill = NSColor.systemOrange.withAlphaComponent(0.48)
         let redFill = NSColor.systemRed.withAlphaComponent(0.78)
-        let boldFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .bold)
-        let semiFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        let boldFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
+        let semiFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
         let centerPara = NSMutableParagraphStyle()
         centerPara.alignment = .center
 
@@ -719,7 +719,7 @@ private final class GanttConcurrencyNSView: NSView {
                     .foregroundColor: c >= 3 ? NSColor.white : NSColor.labelColor,
                     .paragraphStyle: centerPara
                 ]
-                ("\(c)" as NSString).draw(in: CGRect(x: x, y: (h - 15) / 2, width: dayWidth, height: 15), withAttributes: attrs)
+                ("\(c)" as NSString).draw(in: CGRect(x: x, y: (h - 17) / 2, width: dayWidth, height: 17), withAttributes: attrs)
             }
         }
     }
@@ -1056,11 +1056,11 @@ private final class GanttCanvasNSView: NSView {
                     NSColor.secondaryLabelColor.withAlphaComponent(0.11).setFill()
                     NSBezierPath(roundedRect: pr, xRadius: pr.height / 2, yRadius: pr.height / 2).fill()
                     let attrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+                        .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
                         .foregroundColor: NSColor.secondaryLabelColor
                     ]
                     let prefix = pill.isBefore ? "◀ " : "▶ "
-                    ((prefix + pill.text) as NSString).draw(at: NSPoint(x: pr.minX + 10, y: pr.minY + 5), withAttributes: attrs)
+                    ((prefix + pill.text) as NSString).draw(at: NSPoint(x: pr.minX + 10, y: pr.minY + 5.5), withAttributes: attrs)
                 }
             }
 
@@ -1101,11 +1101,11 @@ private final class GanttCanvasNSView: NSView {
                 let para = NSMutableParagraphStyle()
                 para.alignment = .center
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+                    .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
                     .foregroundColor: bar.nsColor,
                     .paragraphStyle: para
                 ]
-                ("+\(bar.extDays)d" as NSString).draw(in: CGRect(x: extRect.minX, y: extRect.midY - 7, width: extRect.width, height: 14), withAttributes: attrs)
+                ("+\(bar.extDays)d" as NSString).draw(in: CGRect(x: extRect.minX, y: extRect.midY - 8, width: extRect.width, height: 16), withAttributes: attrs)
             }
         }
 
@@ -1151,44 +1151,44 @@ private final class GanttCanvasNSView: NSView {
             ctx.saveGState()
             ctx.clip(to: rect.insetBy(dx: 2, dy: 0))
 
-            let tileStep: CGFloat = 440
+            let tileStep: CGFloat = 460
             let tileCount = max(1, Int(rect.width / tileStep))
-            let badgeFont = NSFont.systemFont(ofSize: 10, weight: .bold)
-            let nameFont = NSFont.systemFont(ofSize: 12.5, weight: .bold)
-            let sinceFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            let badgeFont = NSFont.systemFont(ofSize: 11.5, weight: .bold)
+            let nameFont = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+            let sinceFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
             let centerPara = NSMutableParagraphStyle()
             centerPara.alignment = .center
 
             for idx in 0..<tileCount {
                 var cx = rect.minX + CGFloat(idx) * tileStep + (idx == 0 ? (bar.clippedLeft ? 10 : 14) : 16)
                 if idx == 0 && bar.clippedLeft {
-                    ("◀" as NSString).draw(at: NSPoint(x: cx, y: rect.midY - 6.5), withAttributes: [.font: badgeFont, .foregroundColor: permColor])
-                    cx += 13
+                    ("◀" as NSString).draw(at: NSPoint(x: cx, y: rect.midY - 7.5), withAttributes: [.font: badgeFont, .foregroundColor: permColor])
+                    cx += 14
                 }
-                let badgeRect = CGRect(x: cx, y: rect.midY - 9, width: 46, height: 18)
+                let badgeRect = CGRect(x: cx, y: rect.midY - 10, width: 54, height: 20)
                 permColor.setFill()
-                NSBezierPath(roundedRect: badgeRect, xRadius: 9, yRadius: 9).fill()
-                ("∞ 常驻" as NSString).draw(in: CGRect(x: badgeRect.minX, y: badgeRect.minY + 2, width: badgeRect.width, height: 14), withAttributes: [
+                NSBezierPath(roundedRect: badgeRect, xRadius: 10, yRadius: 10).fill()
+                ("∞ 常驻" as NSString).draw(in: CGRect(x: badgeRect.minX, y: badgeRect.minY + 2, width: badgeRect.width, height: 16), withAttributes: [
                     .font: badgeFont, .foregroundColor: NSColor.white, .paragraphStyle: centerPara
                 ])
-                cx += 52
+                cx += 60
 
                 let nameAttrs: [NSAttributedString.Key: Any] = [.font: nameFont, .foregroundColor: NSColor.labelColor]
                 let nameStr = bar.item.name as NSString
-                nameStr.draw(at: NSPoint(x: cx, y: rect.midY - 8), withAttributes: nameAttrs)
+                nameStr.draw(at: NSPoint(x: cx, y: rect.midY - 8.5), withAttributes: nameAttrs)
                 cx += nameStr.size(withAttributes: nameAttrs).width + 8
 
-                if rect.width >= 220 {
-                    ("自 \(bar.previewStart.displayYMD) 起" as NSString).draw(at: NSPoint(x: cx, y: rect.midY - 7), withAttributes: [
+                if rect.width >= 240 {
+                    ("自 \(bar.previewStart.displayYMD) 起" as NSString).draw(at: NSPoint(x: cx, y: rect.midY - 8), withAttributes: [
                         .font: sinceFont, .foregroundColor: NSColor.secondaryLabelColor
                     ])
                 }
             }
-            if rect.width >= 180 {
+            if rect.width >= 190 {
                 let tailStr = "持续开启 → ∞" as NSString
-                let tailAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: permColor]
+                let tailAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12.5, weight: .semibold), .foregroundColor: permColor]
                 let tw = tailStr.size(withAttributes: tailAttrs).width
-                tailStr.draw(at: NSPoint(x: rect.maxX - 10 - tw, y: rect.midY - 7), withAttributes: tailAttrs)
+                tailStr.draw(at: NSPoint(x: rect.maxX - 10 - tw, y: rect.midY - 8), withAttributes: tailAttrs)
             }
             ctx.restoreGState()
         } else {
@@ -1274,7 +1274,7 @@ private final class GanttCanvasNSView: NSView {
             ctx.saveGState()
             ctx.clip(to: rect.insetBy(dx: 1.5, dy: 0))
             if rect.width < 44 {
-                let fontSize: CGFloat = rect.width >= 24 ? 11.5 : 10.5
+                let fontSize: CGFloat = rect.width >= 24 ? 12.5 : 11.5
                 let para = NSMutableParagraphStyle()
                 para.alignment = .center
                 para.lineBreakMode = .byClipping
@@ -1285,17 +1285,17 @@ private final class GanttCanvasNSView: NSView {
                 ]
                 (bar.compactLabel as NSString).draw(in: CGRect(x: rect.minX + 1, y: rect.midY - (fontSize * 0.65), width: rect.width - 2, height: fontSize + 4), withAttributes: attrs)
             } else {
-                let hPad: CGFloat = rect.width < 84 ? 5 : 9
-                let fontSize: CGFloat = rect.width < 84 ? 12.5 : 13.5
+                let hPad: CGFloat = rect.width < 88 ? 5 : 9
+                let fontSize: CGFloat = rect.width < 88 ? 13 : 14
                 var cx = rect.minX + hPad
                 let rightReserve: CGFloat = bar.clippedRight ? 18 : 6
 
                 if bar.clippedLeft {
-                    ("◀" as NSString).draw(at: NSPoint(x: cx, y: rect.midY - 6.5), withAttributes: [
-                        .font: NSFont.systemFont(ofSize: 10, weight: .bold),
+                    ("◀" as NSString).draw(at: NSPoint(x: cx, y: rect.midY - 7.5), withAttributes: [
+                        .font: NSFont.systemFont(ofSize: 11, weight: .bold),
                         .foregroundColor: NSColor.white.withAlphaComponent(0.9)
                     ])
-                    cx += 13
+                    cx += 14
                 }
 
                 let truncPara = NSMutableParagraphStyle()
@@ -1312,31 +1312,31 @@ private final class GanttCanvasNSView: NSView {
                 titleStr.draw(in: CGRect(x: cx, y: rect.midY - (fontSize * 0.62), width: drawTitleW, height: fontSize + 5), withAttributes: titleAttrs)
                 cx += drawTitleW + 6
 
-                if rect.width >= 165 {
+                if rect.width >= 175 {
                     let dateAttrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+                        .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium),
                         .foregroundColor: NSColor.white.withAlphaComponent(0.92)
                     ]
                     let dateStr = bar.dateRangeLabel as NSString
                     let dw = dateStr.size(withAttributes: dateAttrs).width
                     if cx + dw <= rect.maxX - rightReserve - 4 {
-                        dateStr.draw(at: NSPoint(x: cx, y: rect.midY - 7), withAttributes: dateAttrs)
+                        dateStr.draw(at: NSPoint(x: cx, y: rect.midY - 8), withAttributes: dateAttrs)
                     }
                 }
 
                 if rect.width >= 620 {
                     let echoAttrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                        .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
                         .foregroundColor: NSColor.white.withAlphaComponent(0.85)
                     ]
                     let echoStr = bar.fullLabel as NSString
                     let ew = echoStr.size(withAttributes: echoAttrs).width
-                    echoStr.draw(at: NSPoint(x: rect.maxX - rightReserve - ew - 4, y: rect.midY - 7), withAttributes: echoAttrs)
+                    echoStr.draw(at: NSPoint(x: rect.maxX - rightReserve - ew - 4, y: rect.midY - 8), withAttributes: echoAttrs)
                 }
 
                 if bar.clippedRight {
-                    ("▶" as NSString).draw(at: NSPoint(x: rect.maxX - 15, y: rect.midY - 6.5), withAttributes: [
-                        .font: NSFont.systemFont(ofSize: 10, weight: .bold),
+                    ("▶" as NSString).draw(at: NSPoint(x: rect.maxX - 16, y: rect.midY - 7.5), withAttributes: [
+                        .font: NSFont.systemFont(ofSize: 11, weight: .bold),
                         .foregroundColor: NSColor.white.withAlphaComponent(0.9)
                     ])
                 }
@@ -1526,35 +1526,35 @@ enum ActivityScheduleExporter {
         }
 
         let monthAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12.5, weight: .bold),
+            .font: NSFont.systemFont(ofSize: 13.5, weight: .bold),
             .foregroundColor: textPrimary
         ]
         let dayAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
             .foregroundColor: textSecondary
         ]
         let laneTitleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+            .font: NSFont.systemFont(ofSize: 13.5, weight: .semibold),
             .foregroundColor: textPrimary,
             .paragraphStyle: truncPara
         ]
         let laneSubAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: .regular),
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
             .foregroundColor: textSecondary,
             .paragraphStyle: truncPara
         ]
         let barLabelAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
             .foregroundColor: NSColor.white,
             .paragraphStyle: truncPara
         ]
         let barCompactAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .bold),
             .foregroundColor: NSColor.white,
             .paragraphStyle: centerPara
         ]
         let barDateAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
             .foregroundColor: NSColor.white.withAlphaComponent(0.90)
         ]
 

@@ -427,10 +427,18 @@ struct AudioWorkspaceView: View {
             Group {
                 if project == nil {
                     ContentUnavailableView("选择项目", systemImage: "waveform", description: Text("从顶部切换到要试听或导入音频的项目。"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if model.isLoading && model.layout == nil {
-                    ProgressView("正在读取项目音频…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.regular)
+                        Text("正在读取项目音频…")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 } else if let error = model.loadError {
                     ContentUnavailableView("音频工作区不可用", systemImage: "exclamationmark.triangle", description: Text(error))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let layout = model.layout {
                     audioTable(layout)
                         .dectSoftScrollEdges(.vertical)

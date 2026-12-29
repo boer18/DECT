@@ -264,17 +264,16 @@ extension View {
             .shadow(color: Color.black.opacity(0.045), radius: 5, y: 1.5)
     }
 
-    /// Translucent sidebar surface card with refined border contrast.
+    /// Clean elevated sidebar card surface matching the workspace card palette (no muddy gray slab).
     func dectSidebarSurface(cornerRadius: CGFloat = 12) -> some View {
         self
-            .background {
-                MacOSVibrantBackdrop(material: .sidebar, blendingMode: .withinWindow)
-            }
+            .background(Color(nsColor: .textBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.75)
             )
+            .shadow(color: Color.black.opacity(0.045), radius: 5, y: 1.5)
     }
 
     /// Subtle grouped inset card inside headers, inspectors, or settings sheets.

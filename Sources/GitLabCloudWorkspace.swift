@@ -135,9 +135,13 @@ struct GitLabCloudWorkspace: View {
             .background(.bar)
             Divider().opacity(0.5)
             if cloud.loadingProject {
-                ProgressView("正在读取云端项目…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 10) {
+                    ProgressView().controlSize(.regular)
+                    Text("正在读取云端项目…").font(.system(size: 13.5, weight: .medium)).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else if let error = cloud.projectError {
                 ContentUnavailableView("无法读取项目", systemImage: "exclamationmark.triangle", description: Text(error))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let snapshot = cloud.snapshot, let client = cloud.client {
                 switch section {
                 case "audio": CloudAudioView(client: client, snapshot: snapshot, localProjects: localProjects).id(snapshot.id)
@@ -170,27 +174,31 @@ private struct CloudWorkbookWorkspace: View {
                 List(selection: $selectedPath) {
                     ForEach(tables.filter { query.isEmpty || $0.path.localizedStandardContains(query) }, id: \.path) {
                         Text(GitLabReadSession.relativePath($0.path, from: snapshot.structure.dataPath))
-                            .font(.system(size: 12))
+                            .font(.system(size: 13))
                             .lineLimit(2)
+                            .padding(.horizontal, 4)
                             .tag($0.path)
                     }
                 }
-                .listStyle(.sidebar)
+                .listStyle(.inset)
                 .scrollContentBackground(.hidden)
                 .dectSoftScrollEdges(.vertical)
             }
-            .background {
-                MacOSVibrantBackdrop(material: .sidebar, blendingMode: .withinWindow)
-            }
+            .background(Color(nsColor: .textBackgroundColor))
             .frame(minWidth: 220, idealWidth: 285, maxWidth: 375)
             if let entry = tables.first(where: { $0.path == selectedPath }) {
                 CloudWorkbookPane(client: client, snapshot: snapshot, entry: entry).id(entry.path)
             } else if let problem {
                 ContentUnavailableView("无法读取云端表格目录", systemImage: "tablecells", description: Text(problem))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if loading {
-                ProgressView("正在读取配置表目录…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 10) {
+                    ProgressView().controlSize(.regular)
+                    Text("正在读取配置表目录…").font(.system(size: 13.5, weight: .medium)).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else {
                 ContentUnavailableView("选择一张云端配置表", systemImage: "tablecells")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }.task {
             do {
@@ -244,8 +252,12 @@ private struct CloudWorkbookPane: View {
                                       onZoom: { zoom = $0 }, onColumnResize: { widths[$0] = $1 })
             } else if let problem {
                 ContentUnavailableView("无法预览此表", systemImage: "tablecells.badge.ellipsis", description: Text(problem))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ProgressView("正在读取工作表…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 10) {
+                    ProgressView().controlSize(.regular)
+                    Text("正在读取工作表…").font(.system(size: 13.5, weight: .medium)).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
