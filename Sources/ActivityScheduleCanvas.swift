@@ -406,11 +406,11 @@ private final class GanttRulerNSView: NSView {
         }
 
         // 2. Visible day ticks + numbers + weekdays
-        let dayFontSize: CGFloat = dayWidth >= 24 ? 12 : 10.5
+        let dayFontSize: CGFloat = dayWidth >= 24 ? 13 : 11.5
         let dayRegFont = NSFont.systemFont(ofSize: dayFontSize, weight: .medium)
         let dayBoldFont = NSFont.systemFont(ofSize: dayFontSize, weight: .bold)
-        let wkRegFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-        let wkBoldFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        let wkRegFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        let wkBoldFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         let centerPara = NSMutableParagraphStyle()
         centerPara.alignment = .center
 
@@ -620,8 +620,8 @@ private final class GanttHolidayNSView: NSView {
         let minorStroke = NSColor.secondaryLabelColor.withAlphaComponent(0.28)
         let tickColor = NSColor.systemOrange.withAlphaComponent(0.52)
 
-        let majorFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
-        let minorFont = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        let majorFont = NSFont.systemFont(ofSize: 11.5, weight: .bold)
+        let minorFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         let centerPara = NSMutableParagraphStyle()
         centerPara.alignment = .center
         centerPara.lineBreakMode = .byTruncatingTail
@@ -1274,7 +1274,7 @@ private final class GanttCanvasNSView: NSView {
             ctx.saveGState()
             ctx.clip(to: rect.insetBy(dx: 1.5, dy: 0))
             if rect.width < 44 {
-                let fontSize: CGFloat = rect.width >= 24 ? 11 : 9.5
+                let fontSize: CGFloat = rect.width >= 24 ? 11.5 : 10.5
                 let para = NSMutableParagraphStyle()
                 para.alignment = .center
                 para.lineBreakMode = .byClipping
@@ -1286,7 +1286,7 @@ private final class GanttCanvasNSView: NSView {
                 (bar.compactLabel as NSString).draw(in: CGRect(x: rect.minX + 1, y: rect.midY - (fontSize * 0.65), width: rect.width - 2, height: fontSize + 4), withAttributes: attrs)
             } else {
                 let hPad: CGFloat = rect.width < 84 ? 5 : 9
-                let fontSize: CGFloat = rect.width < 84 ? 11.5 : 12.5
+                let fontSize: CGFloat = rect.width < 84 ? 12.5 : 13.5
                 var cx = rect.minX + hPad
                 let rightReserve: CGFloat = bar.clippedRight ? 18 : 6
 

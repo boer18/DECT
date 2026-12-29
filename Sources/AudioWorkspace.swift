@@ -525,7 +525,7 @@ struct AudioWorkspaceView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.bar)
+        .background(Color.primary.opacity(0.022))
     }
 
     private func audioTable(_ layout: ProjectAudioLayout) -> some View {
@@ -646,7 +646,7 @@ struct AudioWorkspaceView: View {
 
             if let row = model.current {
                 Text(row.name)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .lineLimit(1)
                     .frame(maxWidth: 220, alignment: .leading)
                 if model.isPreparing {
@@ -654,15 +654,15 @@ struct AudioWorkspaceView: View {
                     Text("正在读取音频…").foregroundStyle(.secondary)
                     Spacer()
                 } else {
-                    Text(time(model.position)).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                    Text(time(model.position)).font(.system(size: 12).monospacedDigit()).foregroundStyle(.secondary)
                     Slider(value: Binding(get: { model.position }, set: model.seek), in: 0...max(0.01, model.duration))
                         .accessibilityLabel("试听进度")
                         .controlSize(.small)
                         .frame(minWidth: 100)
-                    Text(time(model.duration)).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                    Text(time(model.duration)).font(.system(size: 12).monospacedDigit()).foregroundStyle(.secondary)
                     Divider().frame(height: 16).opacity(0.45)
                     Image(systemName: "speaker.wave.2")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Slider(value: $model.volume, in: 0...1)
                         .accessibilityLabel("试听音量")
@@ -672,18 +672,18 @@ struct AudioWorkspaceView: View {
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform.circle.fill")
-                        .font(.system(size: 15))
+                        .font(.system(size: 16))
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
                     Text("双击或点击任意一行开始试听 · 支持 ↑↓ 键快速切换")
-                        .font(.system(size: 12))
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
             if let feedback = model.feedback {
                 Divider().frame(height: 16).opacity(0.45)
-                Text(feedback).font(.system(size: 11.5)).lineLimit(1).foregroundStyle(.secondary).help(feedback)
+                Text(feedback).font(.system(size: 12.5)).lineLimit(1).foregroundStyle(.secondary).help(feedback)
                 if !model.failures.isEmpty {
                     Button("查看详情") { showsFailures = true }
                         .dectGlassButton(prominent: false, tint: .orange)
@@ -691,7 +691,7 @@ struct AudioWorkspaceView: View {
                 }
             }
         }
-        .font(.caption)
+        .font(.system(size: 12.5))
         .padding(.horizontal, 16)
         .frame(height: 46)
         .dectGlass(.regular, in: Capsule())

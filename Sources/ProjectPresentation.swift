@@ -82,8 +82,8 @@ struct ProjectManagementPanel: View {
                     ForEach($draft.projects) { $project in
                         HStack(alignment: .center, spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(project.originalName).font(.system(size: 13.5, weight: .semibold))
-                                Text(project.rootURL.path).font(.system(size: 11)).foregroundStyle(.secondary)
+                                Text(project.originalName).font(.system(size: 14, weight: .semibold))
+                                Text(project.rootURL.path).font(.system(size: 12)).foregroundStyle(.secondary)
                                     .lineLimit(1).truncationMode(.middle).help(project.rootURL.path)
                             }.frame(maxWidth: .infinity, alignment: .leading)
                             TextField("项目备注名", text: Binding(

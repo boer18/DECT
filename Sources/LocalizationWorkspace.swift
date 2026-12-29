@@ -823,9 +823,9 @@ struct LanguageBrowserView: View {
                 }
                 .frame(width: 32, height: 32)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("多语言").font(.system(size: 15, weight: .semibold))
+                    Text("多语言").font(.system(size: 15.5, weight: .semibold))
                     Text("翻译、手工修改会直接写入工程的 \(model.selectedWorkbookKind.fileName)")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
                         .help(model.workbook?.fileURL.path ?? model.selectedWorkbookKind.fileName)
                 }
@@ -954,7 +954,7 @@ struct LanguageBrowserView: View {
 
             if let actionMessage = model.actionMessage {
                 Label(actionMessage, systemImage: model.isCheckingConsistency || model.isTranslating || model.isSaving ? "clock" : "checkmark.circle.fill")
-                    .font(.system(size: 12))
+                    .font(.system(size: 12.5))
                     .foregroundStyle(model.isCheckingConsistency || model.isTranslating || model.isSaving ? Color.secondary : Color.green)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -969,14 +969,14 @@ struct LanguageBrowserView: View {
             }
             if let errorMessage = model.errorMessage, !model.isLoading {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12))
+                    .font(.system(size: 12.5))
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(.bar)
+        .background(Color.primary.opacity(0.022))
     }
 
     private var selectedLanguageProject: ExportProject? {
@@ -998,7 +998,7 @@ struct LanguageBrowserView: View {
     private var entryList: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("词条").font(.system(size: 13, weight: .semibold))
+                Text("词条").font(.system(size: 14, weight: .semibold))
                 Spacer()
                 GlassStatusPill(text: "\(model.filteredEntries.count)")
             }
@@ -1014,9 +1014,9 @@ struct LanguageBrowserView: View {
             List(selection: $model.selectedEntryID) {
                 ForEach(model.filteredEntries) { entry in
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.key).font(.system(size: 12.5, weight: .medium))
+                        Text(entry.key).font(.system(size: 13, weight: .medium))
                         Text(previewText(for: entry))
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -1064,7 +1064,7 @@ struct LanguageBrowserView: View {
                                 GlassStatusPill(text: "第 \(entry.rowIndex) 行 · \(workbook.sheetName)", color: .accentColor)
                             }
                             Text(workbook.fileURL.path)
-                                .font(.system(size: 11, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }
@@ -1074,16 +1074,16 @@ struct LanguageBrowserView: View {
                             ForEach(workbook.languageColumns) { language in
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack {
-                                        Text(language.displayName).font(.system(size: 13, weight: .semibold))
+                                        Text(language.displayName).font(.system(size: 13.5, weight: .semibold))
                                         Spacer()
                                         Text(language.code)
-                                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                                             .foregroundStyle(.secondary)
-                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .padding(.horizontal, 7).padding(.vertical, 2)
                                             .background(.quaternary.opacity(0.65), in: Capsule())
                                     }
                                     TextEditor(text: model.translationBinding(for: entry, languageCode: language.code))
-                                        .font(.system(size: 13))
+                                        .font(.system(size: 14))
                                         .frame(minHeight: 56)
                                         .padding(4)
                                         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))

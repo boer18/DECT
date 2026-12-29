@@ -42,6 +42,7 @@ struct GridSnapshot {
     let rowCount: Int
     let columnCount: Int
     var estimatedCacheBytes: Int = 0
+    var formatting: GridSheetFormatting = .empty
     var estimatedPaneCacheBytes: Int {
         if estimatedCacheBytes > 0 { return estimatedCacheBytes }
         return max(1_048_576, cells.count * 128 + columnCount * 2_048 + min(rowCount, 1_048_576) * 16)
@@ -104,6 +105,7 @@ final class SheetCellsParser: NSObject, XMLParserDelegate {
         let maxRow: Int
         let maxColumn: Int
         let cachedTextBytes: Int
+        let formatting: GridSheetFormatting
     }
 
     private let sharedStrings: [String]
@@ -112,10 +114,12 @@ final class SheetCellsParser: NSObject, XMLParserDelegate {
     private var maxRow = 0
     private var maxColumn = 0
     private var cachedTextBytes = 0
+    private var formatting = GridSheetFormatting()
 
     private var inSheetData = false
     private var currentAddress: GridAddress?
     private var currentType = "n"
+    private var currentStyleIndex: Int?
     private var currentValue = ""
     private var hasFormula = false
     private var currentFormula = ""
@@ -142,18 +146,62 @@ final class SheetCellsParser: NSObject, XMLParserDelegate {
             cells: delegate.cells,
             maxRow: delegate.maxRow,
             maxColumn: delegate.maxColumn,
-            cachedTextBytes: delegate.cachedTextBytes
+            cachedTextBytes: delegate.cachedTextBytes,
+            formatting: delegate.formatting
         )
     }
 
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         switch localXMLName(name) {
+        case "pane":
+            let state = attributeDict["state"] ?? ""
+            if state == "frozen" || state == "frozenSplit" {
+                if let x = attributeDict["xSplit"].flatMap(Double.init) {
+                    formatting.frozenColumns = max(0, Int(x.rounded()))
+                }
+                if let y = attributeDict["ySplit"].flatMap(Double.init) {
+                    formatting.frozenRows = max(0, Int(y.rounded()))
+                }
+            }
+        case "col":
+            if let lo = attributeDict["min"].flatMap(Int.init),
+               let hi = attributeDict["max"].flatMap(Int.init),
+               lo >= 1, hi >= lo {
+                let cappedHi = min(hi, 512)
+                if lo <= cappedHi {
+                    let styleIdx = attributeDict["style"].flatMap(Int.init)
+                    let widthVal: CGFloat? = {
+                        guard attributeDict["hidden"] != "1" else { return 65 }
+                        guard let raw = attributeDict["width"].flatMap(Double.init), raw > 0 else { return nil }
+                        return CGFloat(min(360, max(72, (raw * 8.0 + 16).rounded())))
+                    }()
+                    for col1 in lo...cappedHi {
+                        let c0 = col1 - 1
+                        if let w = widthVal { formatting.columnWidthsPt[c0] = w }
+                        if let s = styleIdx, s > 0 { formatting.columnStyleIndices[c0] = s }
+                    }
+                }
+            }
         case "sheetData":
             inSheetData = true
+        case "row" where inSheetData:
+            if let r1 = attributeDict["r"].flatMap(Int.init), r1 >= 1 {
+                let r0 = r1 - 1
+                if let s = attributeDict["s"].flatMap(Int.init), s > 0 {
+                    formatting.rowStyleIndices[r0] = s
+                }
+                if attributeDict["customHeight"] == "1", let ht = attributeDict["ht"].flatMap(Double.init), ht > 10 {
+                    formatting.rowHeightsPt[r0] = CGFloat(min(96, max(24, (ht * 1.28).rounded())))
+                }
+            }
         case "c" where inSheetData:
             if let reference = attributeDict["r"], let address = GridAddress(reference) {
                 currentAddress = address
                 currentType = attributeDict["t"] ?? "n"
+                currentStyleIndex = attributeDict["s"].flatMap(Int.init)
+                if let s = currentStyleIndex, s > 0 {
+                    formatting.cellStyleIndices[address] = s
+                }
                 currentValue = ""
                 hasFormula = false
                 currentFormula = ""
@@ -165,6 +213,7 @@ final class SheetCellsParser: NSObject, XMLParserDelegate {
                 inPhonetic = false
             } else {
                 currentAddress = nil
+                currentStyleIndex = nil
             }
         case "f" where currentAddress != nil:
             hasFormula = true
@@ -179,6 +228,29 @@ final class SheetCellsParser: NSObject, XMLParserDelegate {
             inPhonetic = true
         case "t" where currentAddress != nil && (inInlineString || currentType == "inlineStr") && !inPhonetic:
             inInlineText = true
+        case "mergeCell":
+            if let ref = attributeDict["ref"] {
+                let parts = ref.split(separator: ":")
+                if parts.count == 2, let a = GridAddress(String(parts[0])), let b = GridAddress(String(parts[1])) {
+                    let region = GridMergeRegion(
+                        startRow: min(a.row, b.row),
+                        endRow: max(a.row, b.row),
+                        startColumn: min(a.column, b.column),
+                        endColumn: max(a.column, b.column)
+                    )
+                    if region.endRow > region.startRow || region.endColumn > region.startColumn {
+                        let idx = formatting.merges.count
+                        formatting.merges.append(region)
+                        if (region.endRow - region.startRow + 1) * (region.endColumn - region.startColumn + 1) <= 256 {
+                            for r in region.startRow...region.endRow {
+                                for c in region.startColumn...region.endColumn {
+                                    formatting.mergeByCell[GridAddress(row: r, column: c)] = idx
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         default:
             break
         }
@@ -296,15 +368,20 @@ enum GridWorkbookIO {
             throw WorkspaceError(message: "工作簿中没有可读取的工作表。")
         }
         let shared = (try? entry("xl/sharedStrings.xml", in: file)).map(SharedStringsParser.parse) ?? []
+        let themeColors = XLSXStyleParser.parseThemeColors(try? entry("xl/theme/theme1.xml", in: file))
+        let resolvedStyles = XLSXStyleParser.parseStyles(try? entry("xl/styles.xml", in: file), themeRGB: themeColors)
         let sheetData = try entry(sheet.archivePath, in: file)
         let parsed = try SheetCellsParser.parse(sheetData, sharedStrings: shared)
         guard try fingerprint(file) == before else { throw WorkspaceError(message: "读取期间文件发生变化，请重新读取。") }
+        var sheetFormatting = parsed.formatting
+        sheetFormatting.styles = resolvedStyles
         let rowCount = parsed.maxRow + 1, columnCount = parsed.maxColumn + 1
         let estimatedCacheBytes = 1_048_576 + parsed.cells.count * 128 + parsed.cachedTextBytes
             + columnCount * 2_048 + min(rowCount, 1_048_576) * 16
         return GridSnapshot(fileURL: file, fingerprint: before, sheets: sheets, sheet: sheet, cells: parsed.cells,
                             rowCount: rowCount, columnCount: columnCount,
-                            estimatedCacheBytes: estimatedCacheBytes)
+                            estimatedCacheBytes: estimatedCacheBytes,
+                            formatting: sheetFormatting)
     }
 
     /// Convert a source worksheet coordinate to the visible coordinate after
@@ -743,7 +820,8 @@ enum GridWorkbookIO {
                 cells: validated.cells,
                 rowCount: validated.rowCount,
                 columnCount: validated.columnCount,
-                estimatedCacheBytes: validated.estimatedCacheBytes
+                estimatedCacheBytes: validated.estimatedCacheBytes,
+                formatting: validated.formatting
             )
         }
     }
@@ -827,6 +905,34 @@ struct TableHealthIssue: Identifiable {
     let detail: String
 }
 
+enum LubanRowRole: UInt8, Equatable {
+    case normal = 0
+    case varHeader = 1
+    case typeHeader = 2
+    case commentRow = 3
+}
+
+struct GridSelectionStats: Equatable {
+    let cellCount: Int
+    let nonEmptyCount: Int
+    let numericCount: Int
+    let sum: Double
+    let minVal: Double
+    let maxVal: Double
+
+    var average: Double { numericCount > 0 ? sum / Double(numericCount) : 0 }
+
+    static func fmt(_ v: Double) -> String {
+        if abs(v.rounded() - v) < 0.000_001 && abs(v) < 1e14 {
+            let f = NumberFormatter()
+            f.numberStyle = .decimal
+            f.maximumFractionDigits = 0
+            return f.string(from: NSNumber(value: v)) ?? String(format: "%.0f", v)
+        }
+        return String(format: "%.2f", v)
+    }
+}
+
 @MainActor
 final class GridEditorModel: ObservableObject {
     struct SheetPendingDraft {
@@ -836,18 +942,28 @@ final class GridEditorModel: ObservableObject {
         let history: [EditorState]
         let redoHistory: [EditorState]
     }
-    @Published var snapshot: GridSnapshot? { didSet { rowHeights.removeAll() } }
-    @Published var changes: [GridAddress: String] = [:] { didSet { rowHeights.removeAll() } }
-    @Published var insertions: [GridInsertOperation] = [] { didSet { rowHeights.removeAll() } }
+    @Published var snapshot: GridSnapshot? { didSet { rowHeights.removeAll(); invalidateLubanSemanticCache() } }
+    @Published var changes: [GridAddress: String] = [:] { didSet { rowHeights.removeAll(); invalidateLubanSemanticCache() } }
+    @Published var insertions: [GridInsertOperation] = [] { didSet { rowHeights.removeAll(); invalidateLubanSemanticCache() } }
     @Published private(set) var sheetDrafts: [String: SheetPendingDraft] = [:]
-    @Published var anchor = GridAddress(row: 0, column: 0)
-    @Published var extent = GridAddress(row: 0, column: 0)
+
+    // Selection coordinates avoid firing @Published on every 120Hz drag pixel!
+    // AppKit repaints synchronously via onFastSelectionChange; SwiftUI formula/stats bar updates via throttled uiSelectionTick.
+    var anchor = GridAddress(row: 0, column: 0)
+    var extent = GridAddress(row: 0, column: 0)
+    var isDraggingSelection = false
+    @Published private(set) var uiSelectionTick = 0
+    private var lastUITickTime: CFAbsoluteTime = 0
+    private var pendingUITickWork: DispatchWorkItem?
+    var onFastSelectionChange: ((ClosedRange<Int>, ClosedRange<Int>, GridAddress) -> Void)?
+    var onFastCellReload: ((Set<GridAddress>) -> Void)?
+
     @Published var isBusy = false
     @Published var message: String?
     @Published var isError = false
     static let maxColumns = 2_048
     @Published var revision = 0
-    @Published var selectionRevision = 0
+    var selectionRevision = 0
     @Published var frozenRows = 0
     @Published var frozenColumns = 0
     @Published var showingFullContent = false
@@ -861,12 +977,161 @@ final class GridEditorModel: ObservableObject {
     @Published private(set) var searchMatches: [GridAddress] = []
     @Published private(set) var activeSearchIndex = -1
     @Published private(set) var isSearching = false
+    @Published var showsFormatting: Bool = true { didSet { revision += 1 } }
+    @Published var highlightActiveRow: Bool = true { didSet { onFastSelectionChange?(rows, columns, anchor) } }
+    @Published var focusSearchTrigger: Int = 0
+    var copiedRange: (rows: ClosedRange<Int>, columns: ClosedRange<Int>)?
     var fillPreviewTarget: GridAddress?
     private var searchGeneration = 0
     private var searchDebounce: DispatchWorkItem?
     private(set) var searchMatchSet = Set<GridAddress>()
     private(set) var searchRequest = 0
-    func setZoom(_ value: CGFloat) { zoom = min(2.5, max(0.5, value)); revision += 1 }
+
+    // O(1) Cached Luban Semantic Map (rebuilt lazily once per revision)
+    private var cachedLubanRoles: [Int: LubanRowRole]?
+    private var cachedLubanCommentCols: Set<Int>?
+    private func invalidateLubanSemanticCache() {
+        cachedLubanRoles = nil
+        cachedLubanCommentCols = nil
+    }
+    private func ensureLubanCache() {
+        guard cachedLubanRoles == nil else { return }
+        var roles: [Int: LubanRowRole] = [:]
+        var commentCols = Set<Int>()
+        guard snapshot != nil else {
+            cachedLubanRoles = roles
+            cachedLubanCommentCols = commentCols
+            return
+        }
+        let headerLimit = min(12, usedRowCount)
+        var varRow: Int?
+        for r in 0..<headerLimit {
+            let tag = text(GridAddress(row: r, column: 0)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if tag == "##var" {
+                roles[r] = .varHeader
+                varRow = r
+            } else if tag == "##type" {
+                roles[r] = .typeHeader
+            } else if tag.hasPrefix("#") {
+                roles[r] = .commentRow
+            }
+        }
+        if let vr = varRow {
+            for c in 1..<min(usedColumnCount, 256) {
+                let colName = text(GridAddress(row: vr, column: c)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if colName.isEmpty || colName.hasPrefix("#") {
+                    commentCols.insert(c)
+                }
+            }
+        }
+        // Check data rows starting with # comment marker in column A
+        let scanLimit = min(usedRowCount, 5_000)
+        for r in headerLimit..<scanLimit {
+            if let ch = text(GridAddress(row: r, column: 0)).first, ch == "#" {
+                roles[r] = .commentRow
+            }
+        }
+        cachedLubanRoles = roles
+        cachedLubanCommentCols = commentCols
+    }
+    func lubanRowRole(_ row: Int) -> LubanRowRole {
+        ensureLubanCache()
+        return cachedLubanRoles?[row] ?? .normal
+    }
+    func isLubanCommentColumn(_ column: Int) -> Bool {
+        ensureLubanCache()
+        return cachedLubanCommentCols?.contains(column) == true
+    }
+
+    func resolvedCellStyle(_ address: GridAddress) -> GridCellStyle? {
+        guard showsFormatting, let snapshot else { return nil }
+        guard let src = sourceAddress(address) else { return nil }
+        return snapshot.formatting.resolvedStyle(for: src)
+    }
+
+    func formattedDisplayText(_ address: GridAddress) -> String {
+        let raw = text(address)
+        guard showsFormatting, !raw.isEmpty, changes[address] == nil,
+              let style = resolvedCellStyle(address),
+              (style.numFmtId != 0 || style.numFmtCode != nil) else {
+            return raw
+        }
+        return XLSXStyleParser.formatNumericDisplay(raw, numFmtId: style.numFmtId, formatCode: style.numFmtCode)
+    }
+
+    func notifySelectionUpdated(oldRows: ClosedRange<Int>, oldCols: ClosedRange<Int>, oldAnchor: GridAddress) {
+        selectionRevision += 1
+        onFastSelectionChange?(oldRows, oldCols, oldAnchor)
+        if isDraggingSelection {
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastUITickTime >= 0.045 {
+                lastUITickTime = now
+                uiSelectionTick &+= 1
+            } else if pendingUITickWork == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pendingUITickWork = nil
+                    self.lastUITickTime = CFAbsoluteTimeGetCurrent()
+                    self.uiSelectionTick &+= 1
+                }
+                pendingUITickWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.045, execute: work)
+            }
+        } else {
+            pendingUITickWork?.cancel()
+            pendingUITickWork = nil
+            lastUITickTime = CFAbsoluteTimeGetCurrent()
+            uiSelectionTick &+= 1
+        }
+    }
+
+    var selectionStats: GridSelectionStats? {
+        let rRange = rows
+        let cRange = columns
+        let total = rRange.count * cRange.count
+        guard total > 1, snapshot != nil else { return nil }
+        // Cap live scan to 6,000 cells so even selecting 50,000 cells stays 0ms!
+        let maxScan = 6_000
+        var scanned = 0
+        var nonEmpty = 0
+        var numCount = 0
+        var sum = 0.0
+        var minV = Double.greatestFiniteMagnitude
+        var maxV = -Double.greatestFiniteMagnitude
+        outer: for r in rRange {
+            for c in cRange {
+                scanned += 1
+                if scanned > maxScan { break outer }
+                let s = text(GridAddress(row: r, column: c)).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !s.isEmpty else { continue }
+                nonEmpty += 1
+                let cleaned = s.hasSuffix("%") ? String(s.dropLast()) : s.replacingOccurrences(of: ",", with: "")
+                if let val = Double(cleaned), val.isFinite {
+                    let actual = s.hasSuffix("%") ? val / 100.0 : val
+                    numCount += 1
+                    sum += actual
+                    if actual < minV { minV = actual }
+                    if actual > maxV { maxV = actual }
+                }
+            }
+        }
+        guard nonEmpty > 0 else { return nil }
+        return GridSelectionStats(
+            cellCount: min(total, maxScan),
+            nonEmptyCount: nonEmpty,
+            numericCount: numCount,
+            sum: sum,
+            minVal: numCount > 0 ? minV : 0,
+            maxVal: numCount > 0 ? maxV : 0
+        )
+    }
+
+    func setZoom(_ value: CGFloat) {
+        let clamped = min(2.5, max(0.5, value))
+        guard abs(clamped - zoom) > 0.002 else { return }
+        zoom = clamped
+        revision += 1
+    }
     var columnWidths: [Int: CGFloat] = [:] { didSet { rowHeights.removeAll() } }
     @Published var adaptiveRows = false { didSet { rowHeights.removeAll(); revision += 1 } }
     private var rowHeights: [Int: CGFloat] = [:]
@@ -880,12 +1145,37 @@ final class GridEditorModel: ObservableObject {
             let size = (value as NSString).boundingRect(
                 with: NSSize(width: max(30, (columnWidths[column] ?? 140) - 8), height: 96),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: [.font: NSFont.systemFont(ofSize: 12)])
+                attributes: [.font: NSFont.systemFont(ofSize: 13.5)])
             height = min(96, max(height, ceil(size.height) + 8))
             if height == 96 { break }
         }
         rowHeights[row] = height
         return height
+    }
+    func autoFitColumn(_ column: Int) {
+        guard column >= 0, column < columnCount else { return }
+        let count = usedRowCount
+        let sample = Set(Array(0..<min(20, count)) + (0..<min(300, count)).map { $0 * max(1, count - 1) / max(1, min(300, count) - 1) }).sorted()
+        var maxW: CGFloat = 72
+        for row in sample {
+            let addr = GridAddress(row: row, column: column)
+            let value = String(formattedDisplayText(addr).prefix(256))
+            guard !value.isEmpty else { continue }
+            let style = resolvedCellStyle(addr)
+            let font = ProSpreadsheetTextFieldCell.resolveCachedFont(
+                name: style?.fontName,
+                size: style?.fontSize ?? 13.5,
+                bold: (style?.bold ?? false) || row < 4,
+                italic: style?.italic ?? false,
+                monospaced: lubanRowRole(row) == .typeHeader
+            ).font
+            let w = value.components(separatedBy: .newlines).map {
+                ($0 as NSString).size(withAttributes: [.font: font]).width
+            }.max() ?? 0
+            maxW = max(maxW, ceil(w) + 22)
+        }
+        columnWidths[column] = min(440, max(72, maxW))
+        revision += 1
     }
     func fitColumns() {
         // Uniformly sample the sheet plus its headers; selection never triggers this scan.
@@ -898,9 +1188,9 @@ final class GridEditorModel: ObservableObject {
                 let value = String(text(GridAddress(row: row, column: column)).prefix(256))
                 guard !value.isEmpty else { continue }
                 let width = value.components(separatedBy: .newlines).map {
-                    ($0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width
+                    ($0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 13.5)]).width
                 }.max() ?? 0
-                measured.append(width + 16)
+                measured.append(width + 18)
             }
             measured.sort()
             widths[column] = min(360, max(120, measured.isEmpty ? 160 : measured[min(measured.count - 1, Int(Double(measured.count - 1) * 0.92))]))
@@ -952,16 +1242,20 @@ final class GridEditorModel: ObservableObject {
         return ((value + multiple - 1) / multiple) * multiple
     }
     func selectRows(_ row: Int, extending: Bool) {
+        let oldR = rows, oldC = columns, oldA = anchor
         let start = extending && axisSelection == "row" ? anchor.row : row
         anchor = GridAddress(row: start, column: 0)
-        extent = GridAddress(row: row, column: usedColumnCount - 1)
-        axisSelection = "row"; selectionRevision += 1
+        extent = GridAddress(row: max(0, min(rowCount - 1, row)), column: usedColumnCount - 1)
+        axisSelection = "row"
+        notifySelectionUpdated(oldRows: oldR, oldCols: oldC, oldAnchor: oldA)
     }
     func selectColumns(_ column: Int, extending: Bool) {
+        let oldR = rows, oldC = columns, oldA = anchor
         let start = extending && axisSelection == "column" ? anchor.column : column
         anchor = GridAddress(row: 0, column: start)
-        extent = GridAddress(row: usedRowCount - 1, column: column)
-        axisSelection = "column"; selectionRevision += 1
+        extent = GridAddress(row: usedRowCount - 1, column: max(0, min(columnCount - 1, column)))
+        axisSelection = "column"
+        notifySelectionUpdated(oldRows: oldR, oldCols: oldC, oldAnchor: oldA)
     }
     func selectRowsForContextMenu(_ row: Int) -> ClosedRange<Int> {
         if axisSelection != "row" || !rows.contains(row) { selectRows(row, extending: false) }
@@ -1259,6 +1553,7 @@ final class GridEditorModel: ObservableObject {
     func previousSearchMatch() { moveSearchMatch(by: -1) }
 
     func jumpTo(_ address: GridAddress) {
+        let oldR = rows, oldC = columns, oldA = anchor
         let clamped = GridAddress(
             row: max(0, min(rowCount - 1, address.row)),
             column: max(0, min(columnCount - 1, address.column))
@@ -1268,7 +1563,176 @@ final class GridEditorModel: ObservableObject {
         axisSelection = nil
         pendingRevealAddress = clamped
         searchRequest += 1
-        selectionRevision += 1
+        notifySelectionUpdated(oldRows: oldR, oldCols: oldC, oldAnchor: oldA)
+    }
+
+    @discardableResult
+    func parseAndJump(to query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !trimmed.isEmpty else { return false }
+        if let addr = GridAddress(trimmed) {
+            jumpTo(addr)
+            return true
+        }
+        if let rowNum = Int(trimmed), rowNum >= 1 {
+            jumpTo(GridAddress(row: rowNum - 1, column: anchor.column))
+            return true
+        }
+        return false
+    }
+
+    func selectAllDataOrSheet() {
+        let oldR = rows, oldC = columns, oldA = anchor
+        let dataMaxR = max(0, usedRowCount - 1)
+        let dataMaxC = max(0, usedColumnCount - 1)
+        if anchor == GridAddress(row: 0, column: 0) && extent == GridAddress(row: dataMaxR, column: dataMaxC) {
+            extent = GridAddress(row: max(0, rowCount - 1), column: max(0, columnCount - 1))
+        } else {
+            anchor = GridAddress(row: 0, column: 0)
+            extent = GridAddress(row: dataMaxR, column: dataMaxC)
+        }
+        axisSelection = nil
+        notifySelectionUpdated(oldRows: oldR, oldCols: oldC, oldAnchor: oldA)
+    }
+
+    func jumpToEdge(dRow: Int, dCol: Int, extending: Bool) {
+        let maxR = max(0, usedRowCount - 1)
+        let maxC = max(0, usedColumnCount - 1)
+        var curR = extent.row
+        var curC = extent.column
+        func hasVal(_ r: Int, _ c: Int) -> Bool {
+            !text(GridAddress(row: r, column: c)).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let nextR = curR + dRow
+        let nextC = curC + dCol
+        if nextR >= 0, nextR <= maxR, nextC >= 0, nextC <= maxC {
+            if hasVal(curR, curC) && hasVal(nextR, nextC) {
+                while curR + dRow >= 0 && curR + dRow <= maxR && curC + dCol >= 0 && curC + dCol <= maxC && hasVal(curR + dRow, curC + dCol) {
+                    curR += dRow; curC += dCol
+                }
+            } else {
+                curR += dRow; curC += dCol
+                while curR + dRow >= 0 && curR + dRow <= maxR && curC + dCol >= 0 && curC + dCol <= maxC && !hasVal(curR, curC) {
+                    curR += dRow; curC += dCol
+                }
+            }
+        } else if dRow < 0 { curR = 0 }
+        else if dRow > 0 { curR = maxR }
+        else if dCol < 0 { curC = 0 }
+        else if dCol > 0 { curC = maxC }
+
+        select(row: curR, column: curC, extending: extending)
+        pendingRevealAddress = extent
+        searchRequest += 1
+    }
+
+    func fillDownSelection() {
+        guard !isBusy, snapshot != nil else { return }
+        let rRange = rows, cRange = columns
+        if rRange.count >= 2 {
+            var updates: [GridAddress: String] = [:], formulas: Set<GridAddress> = []
+            for c in cRange {
+                let src = GridAddress(row: rRange.lowerBound, column: c)
+                let srcText = inputText(src)
+                let srcFormula = isFormula(src)
+                for r in (rRange.lowerBound + 1)...rRange.upperBound {
+                    let dst = GridAddress(row: r, column: c)
+                    if srcFormula, let body = GridWorkbookIO.formulaBody(srcText) {
+                        updates[dst] = Self.shiftedFormula("=\(body)", rowDelta: r - src.row, columnDelta: 0)
+                        formulas.insert(dst)
+                    } else {
+                        updates[dst] = srcText
+                    }
+                }
+            }
+            edit(updates, formulaAddresses: formulas)
+            message = "已向下填充 \(rRange.count - 1) 行 × \(cRange.count) 列"; isError = false
+        } else if rRange.lowerBound > 0 {
+            var updates: [GridAddress: String] = [:], formulas: Set<GridAddress> = []
+            for c in cRange {
+                let above = GridAddress(row: rRange.lowerBound - 1, column: c)
+                let dst = GridAddress(row: rRange.lowerBound, column: c)
+                let srcText = inputText(above)
+                if isFormula(above), let body = GridWorkbookIO.formulaBody(srcText) {
+                    updates[dst] = Self.shiftedFormula("=\(body)", rowDelta: 1, columnDelta: 0)
+                    formulas.insert(dst)
+                } else {
+                    updates[dst] = srcText
+                }
+            }
+            edit(updates, formulaAddresses: formulas)
+            message = "已复制上一行内容 (⌘D)"; isError = false
+        }
+    }
+
+    func fillRightSelection() {
+        guard !isBusy, snapshot != nil else { return }
+        let rRange = rows, cRange = columns
+        if cRange.count >= 2 {
+            var updates: [GridAddress: String] = [:], formulas: Set<GridAddress> = []
+            for r in rRange {
+                let src = GridAddress(row: r, column: cRange.lowerBound)
+                let srcText = inputText(src)
+                let srcFormula = isFormula(src)
+                for c in (cRange.lowerBound + 1)...cRange.upperBound {
+                    let dst = GridAddress(row: r, column: c)
+                    if srcFormula, let body = GridWorkbookIO.formulaBody(srcText) {
+                        updates[dst] = Self.shiftedFormula("=\(body)", rowDelta: 0, columnDelta: c - src.column)
+                        formulas.insert(dst)
+                    } else {
+                        updates[dst] = srcText
+                    }
+                }
+            }
+            edit(updates, formulaAddresses: formulas)
+            message = "已向右填充 \(rRange.count) 行 × \(cRange.count - 1) 列"; isError = false
+        } else if cRange.lowerBound > 0 {
+            var updates: [GridAddress: String] = [:], formulas: Set<GridAddress> = []
+            for r in rRange {
+                let left = GridAddress(row: r, column: cRange.lowerBound - 1)
+                let dst = GridAddress(row: r, column: cRange.lowerBound)
+                let srcText = inputText(left)
+                if isFormula(left), let body = GridWorkbookIO.formulaBody(srcText) {
+                    updates[dst] = Self.shiftedFormula("=\(body)", rowDelta: 0, columnDelta: 1)
+                    formulas.insert(dst)
+                } else {
+                    updates[dst] = srcText
+                }
+            }
+            edit(updates, formulaAddresses: formulas)
+            message = "已复制左侧列内容 (⌘R)"; isError = false
+        }
+    }
+
+    func duplicateRowBelow(_ row: Int) {
+        guard !isBusy, snapshot != nil, row >= 0, row < rowCount - 1 else { return }
+        let cols = usedColumnCount
+        var copiedValues: [(Int, String, Bool)] = []
+        for c in 0..<cols {
+            let addr = GridAddress(row: row, column: c)
+            copiedValues.append((c, inputText(addr), isFormula(addr)))
+        }
+        insert(axis: .rows, at: row + 1, count: 1)
+        var updates: [GridAddress: String] = [:], formulas: Set<GridAddress> = []
+        for (c, val, wasFormula) in copiedValues where !val.isEmpty {
+            let dst = GridAddress(row: row + 1, column: c)
+            if wasFormula, let body = GridWorkbookIO.formulaBody(val) {
+                updates[dst] = Self.shiftedFormula("=\(body)", rowDelta: 1, columnDelta: 0)
+                formulas.insert(dst)
+            } else {
+                updates[dst] = val
+            }
+        }
+        if !updates.isEmpty {
+            // Merge into the same undo step as the row insertion so a single ⌘Z undoes the whole clone!
+            for (address, value) in updates {
+                changes[address] = value
+                if formulas.contains(address) { formulaAddresses.insert(address) }
+            }
+            revision += 1
+        }
+        selectRows(row + 1, extending: false)
+        message = "已克隆第 \(row + 1) 行到第 \(row + 2) 行（单次 ⌘Z 可完整撤销）"; isError = false
     }
 
     private(set) var pendingRevealAddress: GridAddress?
@@ -1567,9 +2031,15 @@ final class GridEditorModel: ObservableObject {
                         self.formulaAddresses = []
                         if !isSameWorkbookSwitch { self.sheetDrafts = [:] }
                     }
+                    // Apply Excel worksheet's saved column widths & frozen panes automatically!
+                    self.columnWidths = value.formatting.columnWidthsPt
+                    self.frozenRows = min(value.formatting.frozenRows, max(0, self.rowCount - 1))
+                    self.frozenColumns = min(value.formatting.frozenColumns, max(0, self.columnCount - 1))
+                    self.copiedRange = nil
                     self.lastFill = nil; self.fillPreviewTarget = nil
                     self.observedStamp = Self.stamp(value.fileURL)
-                    self.anchor = GridAddress(row: 0, column: 0); self.extent = self.anchor; self.revision += 1
+                    self.anchor = GridAddress(row: 0, column: 0); self.extent = self.anchor
+                    self.selectionRevision += 1; self.uiSelectionTick &+= 1; self.revision += 1
                     self.refreshSearch()
                 case .failure(let error): self.message = error.localizedDescription; self.isError = true
                 }
@@ -1577,10 +2047,16 @@ final class GridEditorModel: ObservableObject {
         }
     }
     func select(row: Int, column: Int, extending: Bool) {
+        let oldR = rows, oldC = columns, oldA = anchor
         axisSelection = nil
         lastFill = nil; fillPreviewTarget = nil
         let address = GridAddress(row: max(0, min(rowCount - 1, row)), column: max(0, min(columnCount - 1, column)))
-        if !extending { anchor = address }; extent = address; selectionRevision += 1
+        if !extending { anchor = address }
+        extent = address
+        guard anchor != oldA || extent != GridAddress(row: oldR.upperBound == anchor.row ? oldR.lowerBound : oldR.upperBound, column: oldC.upperBound) || rows != oldR || columns != oldC else {
+            return
+        }
+        notifySelectionUpdated(oldRows: oldR, oldCols: oldC, oldAnchor: oldA)
     }
     func edit(_ updates: [GridAddress: String], formulaAddresses newFormulaAddresses: Set<GridAddress> = []) {
         guard !isBusy, snapshot != nil else { return }
@@ -1590,6 +2066,9 @@ final class GridEditorModel: ObservableObject {
                 (newFormulaAddresses.contains(address) && !formulaAddresses.contains(address) && !isFormula(address))
         }
         guard hasChange else { return }
+        let oldRowCount = rowCount
+        let oldColumnCount = columnCount
+        copiedRange = nil
         lastFill = nil; fillPreviewTarget = nil
         history.append(EditorState(changes: changes, formulaAddresses: formulaAddresses, insertions: insertions))
         if history.count > 50 { history.removeFirst() }
@@ -1608,8 +2087,20 @@ final class GridEditorModel: ObservableObject {
                 }
             }
         }
-        revision += 1; message = nil; isError = false
-        refreshSearch()
+        message = nil; isError = false
+        // 120fps Fast-Path: if small edit didn't expand virtual buffer or adaptive heights, reload ONLY touched cells!
+        if !adaptiveRows && updates.count <= 64 && rowCount == oldRowCount && columnCount == oldColumnCount, let fastReload = onFastCellReload {
+            fastReload(Set(updates.keys))
+            uiSelectionTick &+= 1
+        } else {
+            revision += 1
+        }
+        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            refreshSearch()
+        }
+    }
+    func hasFormula(_ address: GridAddress) -> Bool {
+        isFormula(address)
     }
     private func isFormula(_ address: GridAddress) -> Bool {
         formulaAddresses.contains(address) || sourceAddress(address).flatMap { snapshot?.cells[$0]?.formula } == true
@@ -1900,6 +2391,8 @@ final class GridEditorModel: ObservableObject {
         let text = GridClipboard.encode(values)
         NSPasteboard.general.setString(text, forType: .string)
         NSPasteboard.general.setString(text, forType: .tabularText)
+        copiedRange = (rows: rows, columns: columns)
+        onFastSelectionChange?(rows, columns, anchor)
         message = "已复制 \(rows.count) 行 × \(columns.count) 列"; isError = false
     }
     func paste(from pasteboard: NSPasteboard = .general) {
@@ -2203,10 +2696,339 @@ enum GridCellEditingSupport {
     }
 }
 
+private final class GridActionMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(title: String, symbol: String? = nil, keyEquivalent: String = "", modifiers: NSEvent.ModifierFlags = [.command], enabled: Bool = true, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: enabled ? #selector(invoke(_:)) : nil, keyEquivalent: keyEquivalent)
+        self.keyEquivalentModifierMask = modifiers
+        self.target = self
+        self.isEnabled = enabled
+        if let symbol, let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+            img.isTemplate = true
+            self.image = img
+        }
+    }
+
+    required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func invoke(_ sender: Any?) {
+        handler()
+    }
+}
+
+final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
+    struct ResolvedCellFont {
+        let font: NSFont
+        let syntheticOblique: Bool
+    }
+    private struct FontKey: Hashable {
+        let familyKey: String
+        let tenthsPt: Int
+        let bold: Bool
+        let italic: Bool
+        let monospaced: Bool
+    }
+    private static var fontCache: [FontKey: ResolvedCellFont] = [:]
+
+    var isRowHeader = false
+    var isRowSelected = false
+    var isActiveRow = false
+    var isEdited = false
+    var isFormulaCell = false
+    var isSearchMatch = false
+    var isActiveSearchMatch = false
+    var isCoveredMergedCell = false
+    var lubanRole: LubanRowRole = .normal
+    var isLubanCommentCol = false
+    var xlsxStyle: GridCellStyle?
+    var zoomScale: CGFloat = 1.0
+    var wrapsLines = false
+
+    static func resolveCachedFont(name: String?, size: CGFloat, bold: Bool, italic: Bool, monospaced: Bool) -> ResolvedCellFont {
+        let fam = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = FontKey(
+            familyKey: fam,
+            tenthsPt: max(80, min(600, Int((size * 10).rounded()))),
+            bold: bold,
+            italic: italic,
+            monospaced: monospaced
+        )
+        if let hit = fontCache[key] { return hit }
+        let pt = CGFloat(key.tenthsPt) / 10.0
+        let resolved = XLSXStyleParser.resolveFont(
+            name: fam.isEmpty ? nil : name,
+            size: pt,
+            bold: bold,
+            italic: italic,
+            monospaced: monospaced
+        )
+        let entry = ResolvedCellFont(font: resolved.font, syntheticOblique: resolved.needsSyntheticOblique)
+        fontCache[key] = entry
+        return entry
+    }
+
+    static func looksNumeric(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        guard !utf8.isEmpty, utf8.count <= 28 else { return false }
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        while idx < end && (utf8[idx] == 0x20 || utf8[idx] == 0x09) { idx = utf8.index(after: idx) }
+        guard idx < end else { return false }
+        if utf8[idx] == 0x2D || utf8[idx] == 0x2B { idx = utf8.index(after: idx) }
+        guard idx < end else { return false }
+        let firstDigitIdx = idx
+        var digits = 0
+        var dots = 0
+        var sawPercent = false
+        while idx < end {
+            let b = utf8[idx]
+            if b >= 0x30 && b <= 0x39 {
+                if sawPercent { return false }
+                digits += 1
+            } else if b == 0x2E {
+                if sawPercent || dots > 0 { return false }
+                dots += 1
+            } else if b == 0x2C {
+                if sawPercent || digits == 0 { return false }
+            } else if b == 0x25 {
+                if sawPercent || digits == 0 { return false }
+                sawPercent = true
+            } else if b == 0x20 {
+                while idx < end && utf8[idx] == 0x20 { idx = utf8.index(after: idx) }
+                break
+            } else {
+                return false
+            }
+            idx = utf8.index(after: idx)
+        }
+        guard idx == end, digits > 0 else { return false }
+        // Keep zero-padded ID codes (e.g. "0012") left-aligned as strings
+        if utf8[firstDigitIdx] == 0x30 && digits > 1 && dots == 0 { return false }
+        return true
+    }
+
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
+        let z = max(0.5, zoomScale)
+        let fullRect = cellFrame.insetBy(dx: -0.5 * z, dy: -0.5 * z)
+
+        if isRowHeader {
+            if isRowSelected {
+                NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
+                fullRect.fill()
+                NSColor.controlAccentColor.setFill()
+                NSRect(x: fullRect.maxX - max(2, 2.2 * z), y: fullRect.minY, width: max(2, 2.2 * z), height: fullRect.height).fill()
+            } else {
+                (NSColor.windowBackgroundColor.blended(withFraction: 0.4, of: .controlBackgroundColor) ?? .controlBackgroundColor).setFill()
+                fullRect.fill()
+            }
+            NSColor.separatorColor.withAlphaComponent(0.6).setFill()
+            NSRect(x: fullRect.maxX - 0.8, y: fullRect.minY, width: 0.8, height: fullRect.height).fill()
+
+            let label = stringValue
+            guard !label.isEmpty else { return }
+            let hdrFont = Self.resolveCachedFont(name: nil, size: 12.0 * z, bold: isRowSelected, italic: false, monospaced: true).font
+            let pStyle = NSMutableParagraphStyle()
+            pStyle.alignment = .center
+            pStyle.lineBreakMode = .byClipping
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: hdrFont,
+                .foregroundColor: isRowSelected ? NSColor.controlAccentColor : NSColor.secondaryLabelColor,
+                .paragraphStyle: pStyle
+            ]
+            let lineH = ceil(hdrFont.ascender - hdrFont.descender + hdrFont.leading)
+            let y = cellFrame.minY + max(0, floor((cellFrame.height - lineH) * 0.5))
+            (label as NSString).draw(in: NSRect(x: cellFrame.minX + 2, y: y, width: max(0, cellFrame.width - 4), height: lineH + 2), withAttributes: attrs)
+            return
+        }
+
+        // Data Cell Background Layering
+        if let xlFill = xlsxStyle?.nsFillColor {
+            xlFill.setFill()
+            fullRect.fill()
+        } else {
+            switch lubanRole {
+            case .varHeader:
+                NSColor.controlAccentColor.withAlphaComponent(0.085).setFill()
+                fullRect.fill()
+            case .typeHeader:
+                NSColor.systemIndigo.withAlphaComponent(0.065).setFill()
+                fullRect.fill()
+            case .commentRow:
+                NSColor.secondaryLabelColor.withAlphaComponent(0.05).setFill()
+                fullRect.fill()
+            case .normal:
+                if isLubanCommentCol {
+                    NSColor.secondaryLabelColor.withAlphaComponent(0.038).setFill()
+                    fullRect.fill()
+                }
+            }
+        }
+
+        if isActiveRow {
+            NSColor.controlAccentColor.withAlphaComponent(0.04).setFill()
+            fullRect.fill()
+        }
+
+        if isEdited {
+            NSColor.systemOrange.withAlphaComponent(0.11).setFill()
+            fullRect.fill()
+        }
+
+        if isActiveSearchMatch {
+            NSColor.systemYellow.withAlphaComponent(0.55).setFill()
+            fullRect.fill()
+        } else if isSearchMatch {
+            NSColor.systemYellow.withAlphaComponent(0.24).setFill()
+            fullRect.fill()
+        }
+
+        if !isCoveredMergedCell, let borders = xlsxStyle?.borders, borders.hasAny {
+            Self.drawBorders(borders, in: fullRect, zoom: z)
+        }
+
+        // Corner Badges (Formula = Emerald Top-Left, Unsaved Edit = Orange Top-Right)
+        if !isCoveredMergedCell {
+            if isFormulaCell {
+                let s = max(4.5, 5.5 * z)
+                let tri = NSBezierPath()
+                tri.move(to: NSPoint(x: fullRect.minX, y: fullRect.minY))
+                tri.line(to: NSPoint(x: fullRect.minX + s, y: fullRect.minY))
+                tri.line(to: NSPoint(x: fullRect.minX, y: fullRect.minY + s))
+                tri.close()
+                NSColor.systemGreen.withAlphaComponent(0.85).setFill()
+                tri.fill()
+            }
+            if isEdited {
+                let s = max(5.0, 6.0 * z)
+                let tri = NSBezierPath()
+                tri.move(to: NSPoint(x: fullRect.maxX, y: fullRect.minY))
+                tri.line(to: NSPoint(x: fullRect.maxX - s, y: fullRect.minY))
+                tri.line(to: NSPoint(x: fullRect.maxX, y: fullRect.minY + s))
+                tri.close()
+                NSColor.systemOrange.setFill()
+                tri.fill()
+            }
+        }
+
+        guard !isCoveredMergedCell else { return }
+        if let tv = controlView as? NSTableView,
+           tv.editedRow >= 0,
+           tv.frameOfCell(atColumn: tv.editedColumn, row: tv.editedRow).intersects(cellFrame) {
+            return
+        }
+
+        let str = stringValue
+        guard !str.isEmpty else { return }
+
+        let basePt: CGFloat = {
+            if let s = xlsxStyle { return s.fontSize }
+            if lubanRole == .typeHeader { return 12.5 }
+            return 13.5
+        }()
+        let isBold = (xlsxStyle?.bold ?? false) || lubanRole == .varHeader
+        let isItalic = (xlsxStyle?.italic ?? false) || lubanRole == .commentRow || isLubanCommentCol
+        let isMono = lubanRole == .typeHeader
+        let resolvedFont = Self.resolveCachedFont(
+            name: isMono ? nil : xlsxStyle?.fontName,
+            size: basePt * z,
+            bold: isBold,
+            italic: isItalic,
+            monospaced: isMono
+        )
+        let cellFont = resolvedFont.font
+
+        let fgColor: NSColor = {
+            if let xlColor = xlsxStyle?.nsTextColor { return xlColor }
+            switch lubanRole {
+            case .varHeader: return .labelColor
+            case .typeHeader: return .systemIndigo
+            case .commentRow: return .secondaryLabelColor
+            case .normal: return isLubanCommentCol ? .secondaryLabelColor : .labelColor
+            }
+        }()
+
+        let align: NSTextAlignment = {
+            switch xlsxStyle?.alignment ?? .general {
+            case .left: return .left
+            case .center: return .center
+            case .right: return .right
+            case .general:
+                if lubanRole == .normal && !isLubanCommentCol && !wrapsLines && Self.looksNumeric(str) {
+                    return .right
+                }
+                return .left
+            }
+        }()
+
+        let pStyle = NSMutableParagraphStyle()
+        pStyle.alignment = align
+        pStyle.lineBreakMode = wrapsLines ? .byWordWrapping : .byTruncatingTail
+
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: cellFont,
+            .foregroundColor: fgColor,
+            .paragraphStyle: pStyle
+        ]
+        if resolvedFont.syntheticOblique {
+            attrs[.obliqueness] = 0.16
+        }
+        if xlsxStyle?.underline == true {
+            attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+        }
+        if xlsxStyle?.strikethrough == true {
+            attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+        }
+
+        let padX = max(4, 6 * z)
+        let innerW = max(0, cellFrame.width - padX * 2)
+        let lineH = ceil(cellFont.ascender - cellFont.descender + cellFont.leading)
+        if wrapsLines || str.contains("\n") {
+            if wrapsLines {
+                let padY = max(2, 3 * z)
+                let drawRect = NSRect(x: cellFrame.minX + padX, y: cellFrame.minY + padY, width: innerW, height: max(0, cellFrame.height - padY * 2))
+                (str as NSString).draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine], attributes: attrs)
+            } else {
+                let firstLine = str.replacingOccurrences(of: "\n", with: " ↵ ")
+                let y = cellFrame.minY + max(0, floor((cellFrame.height - lineH) * 0.5))
+                (firstLine as NSString).draw(in: NSRect(x: cellFrame.minX + padX, y: y, width: innerW, height: lineH + 2), withAttributes: attrs)
+            }
+        } else {
+            let y = cellFrame.minY + max(0, floor((cellFrame.height - lineH) * 0.5))
+            (str as NSString).draw(in: NSRect(x: cellFrame.minX + padX, y: y, width: innerW, height: lineH + 2), withAttributes: attrs)
+        }
+    }
+
+    static func drawBorders(_ borders: GridCellBorders, in rect: NSRect, zoom: CGFloat) {
+        if let top = borders.top {
+            GridCellStyle.nsColor(top.rgba).setFill()
+            let h = max(0.75, top.width * zoom)
+            NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: h).fill()
+        }
+        if let bottom = borders.bottom {
+            GridCellStyle.nsColor(bottom.rgba).setFill()
+            let h = max(0.75, bottom.width * zoom)
+            NSRect(x: rect.minX, y: rect.maxY - h, width: rect.width, height: h).fill()
+        }
+        if let left = borders.left {
+            GridCellStyle.nsColor(left.rgba).setFill()
+            let w = max(0.75, left.width * zoom)
+            NSRect(x: rect.minX, y: rect.minY, width: w, height: rect.height).fill()
+        }
+        if let right = borders.right {
+            GridCellStyle.nsColor(right.rgba).setFill()
+            let w = max(0.75, right.width * zoom)
+            NSRect(x: rect.maxX - w, y: rect.minY, width: w, height: rect.height).fill()
+        }
+    }
+}
 final class CellGridTable: NSTableView, NSTextInputClient {
     weak var editor: GridEditorModel?
     var rowOffset = 0
+    var columnOffset = -1
     var draggingRows = false
+    private var cursorTrackingArea: NSTrackingArea?
     private var filling = false
     private var fillDragStarted = false
     private var fillDragStart = NSPoint.zero
@@ -2262,11 +3084,13 @@ final class CellGridTable: NSTableView, NSTextInputClient {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        clipsToBounds = true
         installLineBreakMonitor()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        clipsToBounds = true
         installLineBreakMonitor()
     }
 
@@ -2472,18 +3296,63 @@ final class CellGridTable: NSTableView, NSTextInputClient {
     func characterIndex(for point: NSPoint) -> Int { 0 }
 
     func dataColumn(_ local: Int) -> Int {
-        guard tableColumns.indices.contains(local) else { return -2 }
-        return Int(tableColumns[local].identifier.rawValue) ?? -2
+        guard local >= 0, local < numberOfColumns else { return -2 }
+        return columnOffset + local
+    }
+    func localColumn(forDataColumn dc: Int) -> Int? {
+        guard dc >= 0 else { return nil }
+        let local = dc - columnOffset
+        return (local >= 0 && local < numberOfColumns) ? local : nil
     }
     func fillHandleRect() -> NSRect? {
         guard let editor, !editor.isBusy else { return nil }
         let globalRow = editor.rows.upperBound - rowOffset
         guard globalRow >= 0, globalRow < numberOfRows else { return nil }
-        guard let localColumn = tableColumns.firstIndex(where: { $0.identifier.rawValue == String(editor.columns.upperBound) }) else { return nil }
-        let cell = frameOfCell(atColumn: localColumn, row: globalRow)
+        guard let localCol = localColumn(forDataColumn: editor.columns.upperBound) else { return nil }
+        let cell = frameOfCell(atColumn: localCol, row: globalRow)
         guard !cell.isNull, !cell.isEmpty else { return nil }
-        let side = min(CGFloat(8), max(CGFloat(6), min(cell.width, cell.height) - 4))
+        let side = min(CGFloat(8.5), max(CGFloat(6.5), min(cell.width, cell.height) - 4))
         return NSRect(x: cell.maxX - side / 2, y: cell.maxY - side / 2, width: side, height: side)
+    }
+    func gridRangeRect(rows: ClosedRange<Int>, columns: ClosedRange<Int>) -> NSRect? {
+        guard numberOfRows > 0, numberOfColumns > 0 else { return nil }
+        let lowRow = max(rows.lowerBound, rowOffset)
+        let highRow = min(rows.upperBound, rowOffset + numberOfRows - 1)
+        guard lowRow <= highRow else { return nil }
+        let minDC = max(0, columnOffset)
+        let maxDC = columnOffset + numberOfColumns - 1
+        let lowDC = max(columns.lowerBound, minDC)
+        let highDC = min(columns.upperBound, maxDC)
+        guard lowDC <= highDC,
+              let fc = localColumn(forDataColumn: lowDC),
+              let lc = localColumn(forDataColumn: highDC) else { return nil }
+        let z = editor?.zoom ?? 1
+        return frameOfCell(atColumn: fc, row: lowRow - rowOffset)
+            .union(frameOfCell(atColumn: lc, row: highRow - rowOffset))
+            .insetBy(dx: -0.5 * z, dy: -0.5 * z)
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let cursorTrackingArea { removeTrackingArea(cursorTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        cursorTrackingArea = area
+    }
+    override func mouseMoved(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if editedRow < 0, let handle = fillHandleRect(), handle.insetBy(dx: -5, dy: -5).contains(p) {
+            NSCursor.crosshair.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+    override func mouseExited(with event: NSEvent) {
+        NSCursor.arrow.set()
     }
     private func invalidateFillPreview() {
         var view: NSView? = self
@@ -2542,18 +3411,151 @@ final class CellGridTable: NSTableView, NSTextInputClient {
     }
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        guard let editor else { return }
+        let z = max(0.5, editor.zoom)
+
+        // 1. Merged Cell Spans (when formatting enabled and no structural insertions)
+        if editor.showsFormatting, editor.insertions.isEmpty,
+           let merges = editor.snapshot?.formatting.merges, !merges.isEmpty {
+            for merge in merges where merge.startRow != merge.endRow || merge.startColumn != merge.endColumn {
+                guard merge.endRow >= rowOffset, merge.startRow < rowOffset + numberOfRows else { continue }
+                guard let mRect = gridRangeRect(rows: merge.startRow...merge.endRow, columns: merge.startColumn...merge.endColumn),
+                      mRect.intersects(dirtyRect) else { continue }
+                if editedRow >= 0 {
+                    let edGlobalR = editedRow + rowOffset
+                    let edGlobalC = dataColumn(editedColumn)
+                    if merge.contains(row: edGlobalR, column: edGlobalC) { continue }
+                }
+                let originStyle = editor.resolvedCellStyle(merge.origin)
+                (originStyle?.nsFillColor ?? NSColor.textBackgroundColor).setFill()
+                mRect.fill()
+                NSColor.separatorColor.withAlphaComponent(0.5).setStroke()
+                let gridBox = NSBezierPath(rect: mRect.insetBy(dx: 0.25, dy: 0.25))
+                gridBox.lineWidth = 0.5
+                gridBox.stroke()
+                if let borders = originStyle?.borders, borders.hasAny {
+                    ProSpreadsheetTextFieldCell.drawBorders(borders, in: mRect, zoom: z)
+                }
+                let text = editor.formattedDisplayText(merge.origin)
+                if !text.isEmpty {
+                    let pt = (originStyle?.fontSize ?? 13.5) * z
+                    let resolved = ProSpreadsheetTextFieldCell.resolveCachedFont(
+                        name: originStyle?.fontName,
+                        size: pt,
+                        bold: originStyle?.bold ?? false,
+                        italic: originStyle?.italic ?? false,
+                        monospaced: false
+                    )
+                    let font = resolved.font
+                    let pStyle = NSMutableParagraphStyle()
+                    switch originStyle?.alignment ?? .center {
+                    case .left: pStyle.alignment = .left
+                    case .right: pStyle.alignment = .right
+                    case .center, .general: pStyle.alignment = .center
+                    }
+                    pStyle.lineBreakMode = .byTruncatingTail
+                    var attrs: [NSAttributedString.Key: Any] = [
+                        .font: font,
+                        .foregroundColor: originStyle?.nsTextColor ?? NSColor.labelColor,
+                        .paragraphStyle: pStyle
+                    ]
+                    if resolved.syntheticOblique {
+                        attrs[.obliqueness] = 0.16
+                    }
+                    if originStyle?.underline == true {
+                        attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    }
+                    if originStyle?.strikethrough == true {
+                        attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                    }
+                    let lineH = ceil(font.ascender - font.descender + font.leading)
+                    let y = mRect.minY + max(2, floor((mRect.height - lineH) * 0.5))
+                    let padX = max(4, 6 * z)
+                    (text as NSString).draw(in: NSRect(x: mRect.minX + padX, y: y, width: max(0, mRect.width - padX * 2), height: lineH + 2), withAttributes: attrs)
+                }
+            }
+        }
+
+        // 2. Copied Range Dashed Border
+        if let copied = editor.copiedRange,
+           let cRect = gridRangeRect(rows: copied.rows, columns: copied.columns),
+           cRect.intersects(dirtyRect) {
+            NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
+            let dash = NSBezierPath(rect: cRect.insetBy(dx: 1, dy: 1))
+            dash.lineWidth = 1.5
+            dash.setLineDash([5, 3], count: 2, phase: 0)
+            dash.stroke()
+        }
+
+        // 3. Active Selection Tint + Crisp 2pt Apple Numbers Frame
+        let selRows = editor.rows, selCols = editor.columns
+        if let selRect = gridRangeRect(rows: selRows, columns: selCols),
+           selRect.insetBy(dx: -4, dy: -4).intersects(dirtyRect) {
+            let isMulti = selRows.count > 1 || selCols.count > 1
+            if isMulti {
+                let fillPath = NSBezierPath(rect: selRect)
+                if let anchorRect = gridRangeRect(rows: editor.anchor.row...editor.anchor.row,
+                                                  columns: editor.anchor.column...editor.anchor.column) {
+                    fillPath.appendRect(anchorRect.insetBy(dx: 1, dy: 1))
+                    fillPath.windingRule = .evenOdd
+                }
+                NSColor.controlAccentColor.withAlphaComponent(0.11).setFill()
+                fillPath.fill()
+            } else if editedRow < 0 {
+                NSColor.controlAccentColor.withAlphaComponent(0.035).setFill()
+                selRect.fill()
+            }
+
+            if editedRow < 0 {
+                let minDC = max(0, columnOffset)
+                let maxDC = columnOffset + numberOfColumns - 1
+                let drawsTop = selRows.lowerBound >= rowOffset
+                let drawsBottom = selRows.upperBound < rowOffset + numberOfRows
+                let drawsLeft = selCols.lowerBound >= minDC
+                let drawsRight = selCols.upperBound <= maxDC
+                let lw: CGFloat = 2.0
+                let insetRect = selRect.insetBy(dx: lw * 0.5, dy: lw * 0.5)
+                NSColor.controlAccentColor.setStroke()
+                let border = NSBezierPath()
+                border.lineWidth = lw
+                border.lineCapStyle = .square
+                if drawsTop {
+                    border.move(to: NSPoint(x: insetRect.minX, y: insetRect.minY))
+                    border.line(to: NSPoint(x: insetRect.maxX, y: insetRect.minY))
+                }
+                if drawsBottom {
+                    border.move(to: NSPoint(x: insetRect.minX, y: insetRect.maxY))
+                    border.line(to: NSPoint(x: insetRect.maxX, y: insetRect.maxY))
+                }
+                if drawsLeft {
+                    border.move(to: NSPoint(x: insetRect.minX, y: insetRect.minY))
+                    border.line(to: NSPoint(x: insetRect.minX, y: insetRect.maxY))
+                }
+                if drawsRight {
+                    border.move(to: NSPoint(x: insetRect.maxX, y: insetRect.minY))
+                    border.line(to: NSPoint(x: insetRect.maxX, y: insetRect.maxY))
+                }
+                border.stroke()
+            }
+        }
+
+        // 4. Fill Handle Drag Preview
         for rect in fillPreviewRects() {
             NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
             rect.insetBy(dx: 1, dy: 1).fill()
-            NSColor.controlAccentColor.withAlphaComponent(0.8).setStroke()
+            NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
             let outline = NSBezierPath(rect: rect.insetBy(dx: 1, dy: 1))
             outline.lineWidth = 1.5
             outline.setLineDash([4, 3], count: 2, phase: 0)
             outline.stroke()
         }
-        guard let handle = fillHandleRect() else { return }
+
+        // 5. Crisp White-Haloed Fill Handle
+        guard editedRow < 0, let handle = fillHandleRect() else { return }
+        NSColor.textBackgroundColor.setFill()
+        NSBezierPath(roundedRect: handle.insetBy(dx: -0.8, dy: -0.8), xRadius: 2.2, yRadius: 2.2).fill()
         NSColor.controlAccentColor.setFill()
-        NSBezierPath(roundedRect: handle.insetBy(dx: 1, dy: 1), xRadius: 1.5, yRadius: 1.5).fill()
+        NSBezierPath(roundedRect: handle.insetBy(dx: 0.8, dy: 0.8), xRadius: 1.6, yRadius: 1.6).fill()
     }
     override var acceptsFirstResponder: Bool { true }
     override func mouseDown(with event: NSEvent) {
@@ -2596,36 +3598,81 @@ final class CellGridTable: NSTableView, NSTextInputClient {
         let localRow = row(at: point)
         let localColumn = column(at: point)
         let c = dataColumn(localColumn)
-        guard localRow >= 0, c == -1 else {
+        guard localRow >= 0 else {
             super.rightMouseDown(with: event)
             return
         }
         let row = localRow + rowOffset
         guard row >= 0, row < editor.rowCount else { return }
+
+        if c == -1 {
+            editor.onActivate?()
+            endDirectTyping()
+            window?.makeFirstResponder(self)
+            let selectedRows = editor.selectRowsForContextMenu(row)
+            let deleteStart = selectedRows.lowerBound
+            let deleteCount = selectedRows.count
+            popUpGridInsertMenu(at: point, in: self, items: [
+                GridInsertMenuItem(title: "在上方插入行", systemImage: "rectangle.insert.row.above",
+                                   maximumCount: max(1, 1_048_576 - row),
+                                   action: { [weak editor] count in
+                                       editor?.insert(axis: .rows, at: row, count: count)
+                                   }),
+                GridInsertMenuItem(title: "在下方插入行", systemImage: "rectangle.insert.row.below",
+                                   maximumCount: max(1, 1_048_576 - (row + 1)),
+                                   action: { [weak editor] count in
+                                       editor?.insert(axis: .rows, at: row + 1, count: count)
+                                   }),
+                GridInsertMenuItem(title: "删除行", systemImage: "trash",
+                                   maximumCount: deleteCount, fixedCount: deleteCount,
+                                   actionVerb: "删除", iconColor: .systemRed,
+                                   action: { [weak editor] count in
+                                       editor?.remove(axis: .rows, at: deleteStart, count: count)
+                                   })
+            ])
+            return
+        }
+
+        guard c >= 0, c < editor.columnCount else {
+            super.rightMouseDown(with: event)
+            return
+        }
         editor.onActivate?()
         endDirectTyping()
         window?.makeFirstResponder(self)
-        let selectedRows = editor.selectRowsForContextMenu(row)
-        let deleteStart = selectedRows.lowerBound
-        let deleteCount = selectedRows.count
-        popUpGridInsertMenu(at: point, in: self, items: [
-            GridInsertMenuItem(title: "在上方插入行", systemImage: "rectangle.insert.row.above",
-                               maximumCount: max(1, 1_048_576 - row),
-                               action: { [weak editor] count in
-                                   editor?.insert(axis: .rows, at: row, count: count)
-                               }),
-            GridInsertMenuItem(title: "在下方插入行", systemImage: "rectangle.insert.row.below",
-                               maximumCount: max(1, 1_048_576 - (row + 1)),
-                               action: { [weak editor] count in
-                                   editor?.insert(axis: .rows, at: row + 1, count: count)
-                               }),
-            GridInsertMenuItem(title: "删除行", systemImage: "trash",
-                               maximumCount: deleteCount, fixedCount: deleteCount,
-                               actionVerb: "删除", iconColor: .systemRed,
-                               action: { [weak editor] count in
-                                   editor?.remove(axis: .rows, at: deleteStart, count: count)
-                               })
-        ])
+        if !(editor.rows.contains(row) && editor.columns.contains(c)) {
+            editor.select(row: row, column: c, extending: false)
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(GridActionMenuItem(title: "复制", keyEquivalent: "c") { [weak editor] in editor?.copy() })
+        menu.addItem(GridActionMenuItem(title: "粘贴", keyEquivalent: "v") { [weak editor] in editor?.paste() })
+        menu.addItem(GridActionMenuItem(title: "清空选区内容") { [weak editor] in editor?.clearSelection() })
+        menu.addItem(.separator())
+        menu.addItem(GridActionMenuItem(title: "向下填充", keyEquivalent: "d") { [weak editor] in editor?.fillDownSelection() })
+        menu.addItem(GridActionMenuItem(title: "向右填充", keyEquivalent: "r") { [weak editor] in editor?.fillRightSelection() })
+        menu.addItem(GridActionMenuItem(title: "克隆第 \(row + 1) 行到下方") { [weak editor] in editor?.duplicateRowBelow(row) })
+        menu.addItem(.separator())
+        menu.addItem(GridActionMenuItem(title: "在上方插入 1 行") { [weak editor] in editor?.insert(axis: .rows, at: row, count: 1) })
+        menu.addItem(GridActionMenuItem(title: "在下方插入 1 行") { [weak editor] in editor?.insert(axis: .rows, at: row + 1, count: 1) })
+        let delRows = editor.rows
+        let canDeleteRow = delRows.upperBound < editor.usedRowCount
+        menu.addItem(GridActionMenuItem(title: "删除所选 \(delRows.count) 行", enabled: canDeleteRow) { [weak editor] in
+            editor?.remove(axis: .rows, at: delRows.lowerBound, count: delRows.count)
+        })
+        menu.addItem(.separator())
+        let colLabel = GridAddress.columnName(c)
+        menu.addItem(GridActionMenuItem(title: "按 \(colLabel) 列升序排序（跳过表头）") { [weak editor] in editor?.sortColumn(c, ascending: true) })
+        menu.addItem(GridActionMenuItem(title: "按 \(colLabel) 列降序排序（跳过表头）") { [weak editor] in editor?.sortColumn(c, ascending: false) })
+        let cellVal = editor.text(GridAddress(row: row, column: c)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cellVal.isEmpty {
+            let short = cellVal.count > 18 ? String(cellVal.prefix(18)) + "…" : cellVal
+            menu.addItem(.separator())
+            menu.addItem(GridActionMenuItem(title: "搜索「\(short)」") { [weak editor] in
+                editor?.searchText = cellVal
+            })
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
     override func mouseDragged(with event: NSEvent) {
         if filling {
@@ -2637,13 +3684,18 @@ final class CellGridTable: NSTableView, NSTextInputClient {
             updateFillTarget(with: event)
             return
         }
+        editor?.isDraggingSelection = true
         let p = convert(event.locationInWindow, from: nil), localRow = row(at: p), r = localRow + rowOffset, c = dataColumn(column(at: p))
-        guard localRow >= 0 else { return }
+        guard localRow >= 0 else { autoscroll(with: event); return }
         if draggingRows { editor?.selectRows(r, extending: true); autoscroll(with: event); return }
-        guard c >= 0 else { return }
+        guard c >= 0 else { autoscroll(with: event); return }
         editor?.select(row: r, column: c, extending: true); autoscroll(with: event)
     }
     override func mouseUp(with event: NSEvent) {
+        if let editor, editor.isDraggingSelection {
+            editor.isDraggingSelection = false
+            editor.notifySelectionUpdated(oldRows: editor.rows, oldCols: editor.columns, oldAnchor: editor.anchor)
+        }
         if filling {
             if fillDragStarted { updateFillTarget(with: event) }
             let target = fillDragStarted ? editor?.fillPreviewTarget : nil
@@ -2663,34 +3715,54 @@ final class CellGridTable: NSTableView, NSTextInputClient {
     @objc func paste(_ sender: Any?) { endDirectTyping(); editor?.paste() }
     override func keyDown(with event: NSEvent) {
         guard let editor, !editor.isBusy else { return }
-        // Once an IME has started composing, navigation, backspace, and
-        // return belong to the input method first (for candidate selection or
-        // cancellation), not to the grid's cell-selection shortcuts.
         if hasMarkedText() {
             handledTextInputEvent = false
             interpretKeyEvents([event])
             if handledTextInputEvent || hasMarkedText() { return }
         }
+        let extending = event.modifierFlags.contains(.shift)
         if event.modifierFlags.contains(.command) {
             endDirectTyping()
+            switch event.keyCode {
+            case 123: editor.jumpToEdge(dRow: 0, dCol: -1, extending: extending); return
+            case 124: editor.jumpToEdge(dRow: 0, dCol: 1, extending: extending); return
+            case 125: editor.jumpToEdge(dRow: 1, dCol: 0, extending: extending); return
+            case 126: editor.jumpToEdge(dRow: -1, dCol: 0, extending: extending); return
+            default: break
+            }
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "c": editor.copy()
+            case "x": editor.copy(); editor.clearSelection()
             case "v": editor.paste()
+            case "a": editor.selectAllDataOrSheet()
+            case "d": editor.fillDownSelection()
+            case "r": editor.fillRightSelection()
+            case "f": editor.focusSearchTrigger &+= 1
             case "s": editor.save()
             case "z":
                 event.modifierFlags.contains(.shift) ? editor.redo() : editor.undo()
-                // reloadData can make AppKit move focus to the window content;
-                // keep the grid as the responder so repeated ⌘Z works.
                 window?.makeFirstResponder(self)
             default: super.keyDown(with: event)
             }
             return
         }
-        let extending = event.modifierFlags.contains(.shift)
         var row = editor.extent.row, column = editor.extent.column
         switch event.keyCode {
+        case 53: // Esc clears copied range dashed outline
+            if editor.copiedRange != nil {
+                editor.copiedRange = nil
+                editor.onFastSelectionChange?(editor.rows, editor.columns, editor.anchor)
+                return
+            }
+            super.keyDown(with: event); return
         case 123: column -= 1
-        case 124, 48: column += 1
+        case 124: column += 1
+        case 48: // Tab / Shift+Tab moves without extending selection
+            endDirectTyping()
+            editor.select(row: row, column: column + (extending ? -1 : 1), extending: false)
+            if editor.extent.row >= rowOffset { scrollRowToVisible(editor.extent.row - rowOffset) }
+            if let c = localColumn(forDataColumn: editor.extent.column) { scrollColumnToVisible(c) }
+            return
         case 125: row += 1
         case 126: row -= 1
         case 51, 117: endDirectTyping(); editor.clearSelection(); return
@@ -2700,8 +3772,9 @@ final class CellGridTable: NSTableView, NSTextInputClient {
                 return
             }
             endDirectTyping()
-            let local = tableColumns.firstIndex { $0.identifier.rawValue == String(column) }
-            if let local, row >= rowOffset, row - rowOffset < numberOfRows { editColumn(local, row: row - rowOffset, with: event, select: true) }
+            if let local = localColumn(forDataColumn: column), row >= rowOffset, row - rowOffset < numberOfRows {
+                editColumn(local, row: row - rowOffset, with: event, select: true)
+            }
             return
         default:
             let blockedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
@@ -2709,16 +3782,6 @@ final class CellGridTable: NSTableView, NSTextInputClient {
                let typed = event.characters,
                !typed.isEmpty,
                typed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }) {
-                // Excel-style direct entry: a normal single click followed by
-                // typing replaces the selected cell immediately. Further
-                // characters in the same typing session append to that first
-                // character, without opening a field editor or showing a caret.
-                // ASCII digits are committed directly when there is no visible
-                // IME composition. Some Chinese input methods temporarily keep
-                // a first digit as marked text; sending the next digit through
-                // interpretKeyEvents then replaces it, so direct numeric entry
-                // must bypass that path. Once marked text exists, digits still
-                // go to the IME so candidate selection keeps working.
                 if isASCIIInteger(typed) && !hasMarkedText() {
                     enterDirectText(typed, editor: editor)
                     return
@@ -2736,7 +3799,7 @@ final class CellGridTable: NSTableView, NSTextInputClient {
         endDirectTyping()
         editor.select(row: row, column: column, extending: extending)
         if editor.extent.row >= rowOffset { scrollRowToVisible(editor.extent.row - rowOffset) }
-        if let c = tableColumns.firstIndex(where: { $0.identifier.rawValue == String(editor.extent.column) }) { scrollColumnToVisible(c) }
+        if let c = localColumn(forDataColumn: editor.extent.column) { scrollColumnToVisible(c) }
     }
 }
 
@@ -2744,7 +3807,18 @@ final class GridColumnHeader: NSTableHeaderView {
     private var resizingColumn: NSTableColumn?
     private var resizeStartX: CGFloat = 0
     private var resizeStartWidth: CGFloat = 0
+    private var headerTrackingArea: NSTrackingArea?
     private(set) var appliedZoom: CGFloat = 1
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        clipsToBounds = true
+    }
 
     func applyZoom(_ value: CGFloat) {
         let zoom = min(2.5, max(0.5, value))
@@ -2758,11 +3832,96 @@ final class GridColumnHeader: NSTableHeaderView {
         needsDisplay = true
     }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let headerTrackingArea { removeTrackingArea(headerTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        headerTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard let table = tableView else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if resizableColumn(near: point, in: table) != nil {
+            NSCursor.resizeLeftRight.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let clampedDirty = bounds.intersection(dirtyRect)
+        guard !clampedDirty.isNull, !clampedDirty.isEmpty else { return }
+        let baseBg = NSColor.windowBackgroundColor.blended(withFraction: 0.45, of: .controlBackgroundColor) ?? .controlBackgroundColor
+        baseBg.setFill()
+        clampedDirty.fill()
+
+        guard let table = tableView as? CellGridTable else {
+            super.draw(dirtyRect)
+            return
+        }
+        let editor = table.editor
+        let colCount = table.numberOfColumns
+        let fontNormal = NSFont.systemFont(ofSize: 12.5 * appliedZoom, weight: .semibold)
+        let fontActive = NSFont.systemFont(ofSize: 12.5 * appliedZoom, weight: .bold)
+        let pStyle = NSMutableParagraphStyle()
+        pStyle.alignment = .center
+        pStyle.lineBreakMode = .byTruncatingTail
+
+        for index in 0..<colCount {
+            let rect = headerRect(ofColumn: index)
+            guard rect.intersects(dirtyRect) else { continue }
+            let dc = table.dataColumn(index)
+            let isSelected = dc >= 0 && (editor?.columns.contains(dc) == true)
+
+            if isSelected {
+                NSColor.controlAccentColor.withAlphaComponent(0.15).setFill()
+                rect.fill()
+                NSColor.controlAccentColor.setFill()
+                NSRect(x: rect.minX, y: rect.maxY - max(2, 2 * appliedZoom), width: rect.width, height: max(2, 2 * appliedZoom)).fill()
+            }
+
+            NSColor.separatorColor.withAlphaComponent(0.55).setFill()
+            NSRect(x: rect.maxX - 0.8, y: rect.minY + 3, width: 0.8, height: max(0, rect.height - 6)).fill()
+
+            let title = table.tableColumns[index].title
+            let font = isSelected ? fontActive : fontNormal
+            let fg: NSColor = isSelected ? .controlAccentColor : (dc < 0 ? .tertiaryLabelColor : .secondaryLabelColor)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: fg,
+                .paragraphStyle: pStyle
+            ]
+            let lineH = ceil(font.ascender - font.descender + font.leading)
+            let y = rect.minY + max(0, floor((rect.height - lineH) * 0.5))
+            (title as NSString).draw(in: NSRect(x: rect.minX + 3, y: y, width: max(0, rect.width - 6), height: lineH + 2), withAttributes: attrs)
+        }
+
+        NSColor.separatorColor.withAlphaComponent(0.75).setFill()
+        NSRect(x: clampedDirty.minX, y: bounds.maxY - 0.8, width: clampedDirty.width, height: 0.8).fill()
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard let table = tableView as? CellGridTable, let editor = table.editor,
               !editor.isBusy else { return }
         let point = convert(event.locationInWindow, from: nil)
         if let column = resizableColumn(near: point, in: table) {
+            if event.clickCount == 2, let colID = Int(column.identifier.rawValue), colID >= 0 {
+                table.endDirectTyping()
+                editor.autoFitColumn(colID)
+                table.window?.makeFirstResponder(table)
+                return
+            }
             resizingColumn = column
             resizeStartX = point.x
             resizeStartWidth = column.width
@@ -2909,6 +4068,24 @@ struct CellGrid: NSViewRepresentable {
     func updateNSView(_ view: FrozenGridView, context: Context) { view.update() }
 }
 
+private final class NonInteractiveFreezeLine: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        clipsToBounds = true
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        clipsToBounds = true
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.intersection(dirtyRect)
+        guard !r.isNull, !r.isEmpty else { return }
+        NSColor.separatorColor.withAlphaComponent(0.9).setFill()
+        r.fill()
+    }
+}
+
 // Four regions share one editor. Only the body scrolls on both axes; the top
 // follows its horizontal offset and the left follows its vertical offset.
 final class FrozenGridView: NSView {
@@ -2919,9 +4096,14 @@ final class FrozenGridView: NSView {
     var syncing = false
     var lastRevision = -1
     var lastSelectionRevision = -1
+    private var lastAdaptiveRows = false
     private var lastSelectedRows: ClosedRange<Int>?
+    private var lastSelectedCols: ClosedRange<Int>?
+    private var lastAnchor = GridAddress(row: 0, column: 0)
     private var lastSearchRequest = -1
     private var scrollRestoreGeneration = 0
+    private let freezeVerticalLine = NonInteractiveFreezeLine()
+    private let freezeHorizontalLine = NonInteractiveFreezeLine()
     var fillOptionsButton: NSButton?
     var fillOptionsPopover: NSPopover?
     private var fillOptionsObservation: AnyCancellable?
@@ -2929,6 +4111,10 @@ final class FrozenGridView: NSView {
     init(_ model: GridEditorModel) {
         self.model = model
         super.init(frame: .zero)
+        freezeVerticalLine.isHidden = true
+        freezeHorizontalLine.isHidden = true
+        addSubview(freezeVerticalLine)
+        addSubview(freezeHorizontalLine)
         let image = NSImage(systemSymbolName: "arrow.down.right.square",
                             accessibilityDescription: "填充选项") ?? NSImage(size: NSSize(width: 16, height: 16))
         let button = NSButton(title: "⌄", target: nil, action: nil)
@@ -2957,12 +4143,116 @@ final class FrozenGridView: NSView {
                 self.updateFillOptionsButton()
             }
         }
+        bindFastModelCallbacks()
         update()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     deinit {
         observations.forEach { NotificationCenter.default.removeObserver($0) }
         fillOptionsObservation?.cancel()
+    }
+
+    private func bindFastModelCallbacks() {
+        model.onFastSelectionChange = { [weak self] oldRows, oldCols, oldAnchor in
+            guard let self else { return }
+            self.applyFastSelectionUpdate(oldRows: oldRows, oldCols: oldCols, oldAnchor: oldAnchor)
+        }
+        model.onFastCellReload = { [weak self] addresses in
+            guard let self else { return }
+            self.applyFastCellReload(addresses)
+        }
+    }
+
+    private func applyFastSelectionUpdate(oldRows: ClosedRange<Int>, oldCols: ClosedRange<Int>, oldAnchor: GridAddress) {
+        lastSelectionRevision = model.selectionRevision
+        lastSelectedRows = model.rows
+        lastSelectedCols = model.columns
+        lastAnchor = model.anchor
+        guard !regions.contains(where: { $0.table.editedRow >= 0 }) else { return }
+
+        let newRows = model.rows
+        let newCols = model.columns
+        let newAnchor = model.anchor
+        let colsChanged = oldCols != newCols
+
+        for region in regions {
+            let table = region.table
+            let visible = table.rows(in: table.visibleRect)
+            if visible.length > 0 {
+                let visStart = table.rowOffset + visible.location
+                let visEnd = visStart + visible.length - 1
+
+                // 1) Reload ONLY row-header column (col 0 when columnOffset == -1)
+                if table.columnOffset == -1, table.numberOfColumns > 0 {
+                    var hdrRows = IndexSet()
+                    let lo1 = max(oldRows.lowerBound, visStart), hi1 = min(oldRows.upperBound, visEnd)
+                    if lo1 <= hi1 { hdrRows.insert(integersIn: (lo1 - table.rowOffset)...(hi1 - table.rowOffset)) }
+                    let lo2 = max(newRows.lowerBound, visStart), hi2 = min(newRows.upperBound, visEnd)
+                    if lo2 <= hi2 { hdrRows.insert(integersIn: (lo2 - table.rowOffset)...(hi2 - table.rowOffset)) }
+                    if !hdrRows.isEmpty {
+                        table.reloadData(forRowIndexes: hdrRows, columnIndexes: IndexSet(integer: 0))
+                    }
+                }
+
+                // 2) Reload ONLY old/new anchor cell if anchor changed (for formula/number display text swap)
+                if oldAnchor != newAnchor {
+                    for addr in [oldAnchor, newAnchor] {
+                        if region.range.contains(addr.row), let lc = table.localColumn(forDataColumn: addr.column) {
+                            table.reloadData(forRowIndexes: IndexSet(integer: addr.row - table.rowOffset),
+                                             columnIndexes: IndexSet(integer: lc))
+                        }
+                    }
+                }
+            }
+
+            // 3) Dirty-rect invalidation for 120Hz selection box + active-row highlight
+            var dirty = NSRect.null
+            if let r1 = table.gridRangeRect(rows: oldRows, columns: oldCols) {
+                dirty = dirty.union(r1.insetBy(dx: -14, dy: -14))
+            }
+            if let r2 = table.gridRangeRect(rows: newRows, columns: newCols) {
+                dirty = dirty.union(r2.insetBy(dx: -14, dy: -14))
+            }
+            if model.highlightActiveRow && oldAnchor.row != newAnchor.row {
+                for r in [oldAnchor.row, newAnchor.row] where region.range.contains(r) {
+                    dirty = dirty.union(table.rect(ofRow: r - table.rowOffset))
+                }
+            }
+            if !dirty.isNull {
+                table.setNeedsDisplay(dirty)
+            } else {
+                table.needsDisplay = true
+            }
+
+            if colsChanged {
+                table.headerView?.needsDisplay = true
+            }
+        }
+        updateFillOptionsButton()
+        revealActiveSearchMatchIfNeeded()
+    }
+
+    private func applyFastCellReload(_ addresses: Set<GridAddress>) {
+        lastRevision = model.revision
+        guard !regions.contains(where: { $0.table.editedRow >= 0 }) else { return }
+        for region in regions {
+            let table = region.table
+            var rowSet = IndexSet()
+            var colSet = IndexSet()
+            for addr in addresses where region.range.contains(addr.row) {
+                if let lc = table.localColumn(forDataColumn: addr.column) {
+                    rowSet.insert(addr.row - table.rowOffset)
+                    colSet.insert(lc)
+                }
+            }
+            if !rowSet.isEmpty && !colSet.isEmpty {
+                table.reloadData(forRowIndexes: rowSet, columnIndexes: colSet)
+                for lr in rowSet {
+                    table.setNeedsDisplay(table.rect(ofRow: lr))
+                }
+            }
+        }
+        updateFillOptionsButton()
     }
 
     private func selectedFillTable() -> CellGridTable? {
@@ -3106,12 +4396,23 @@ final class FrozenGridView: NSView {
             lastRevision = -1
             needsLayout = true
         }
-        let fullReloadNeeded = lastRevision != model.revision
+        let adaptiveChanged = lastAdaptiveRows != model.adaptiveRows
+        if adaptiveChanged {
+            lastAdaptiveRows = model.adaptiveRows
+        }
+        let fullReloadNeeded = lastRevision != model.revision || adaptiveChanged
         if fullReloadNeeded {
             lastRevision = model.revision
             lastSelectionRevision = model.selectionRevision
             lastSelectedRows = model.rows
+            lastSelectedCols = model.columns
+            lastAnchor = model.anchor
             regions.forEach {
+                if adaptiveChanged {
+                    // Rebind delegate so NSTableView re-queries responds(to: tableView(_:heightOfRow:))!
+                    $0.table.delegate = nil
+                    $0.table.delegate = $0
+                }
                 // Scale the table's actual geometry instead of magnifying the
                 // scroll document. Header and body then share one coordinate
                 // system in both normal and frozen layouts.
@@ -3136,7 +4437,7 @@ final class FrozenGridView: NSView {
             if shouldRestoreFocus {
                 let target = regions.first(where: {
                     $0.range.contains(model.anchor.row) &&
-                    $0.table.tableColumns.contains { $0.identifier.rawValue == String(model.anchor.column) }
+                    $0.table.localColumn(forDataColumn: model.anchor.column) != nil
                 })?.table ?? regions.last?.table
                 if let target { window?.makeFirstResponder(target) }
             }
@@ -3148,34 +4449,10 @@ final class FrozenGridView: NSView {
                 previousSignature: previousSignature,
                 revision: revisionToRestore)
         } else if lastSelectionRevision != model.selectionRevision {
-            let oldRows = lastSelectedRows
-            let newRows = model.rows
-            lastSelectionRevision = model.selectionRevision
-            lastSelectedRows = newRows
-            for region in regions {
-                let visible = region.table.rows(in: region.table.visibleRect)
-                if visible.length > 0 {
-                    let visibleGlobalStart = region.table.rowOffset + visible.location
-                    let visibleGlobalEnd = visibleGlobalStart + visible.length - 1
-                    var dirtyLocalRows = IndexSet()
-                    func collect(_ range: ClosedRange<Int>?) {
-                        guard let range else { return }
-                        let lo = max(range.lowerBound, visibleGlobalStart)
-                        let hi = min(range.upperBound, visibleGlobalEnd)
-                        if lo <= hi {
-                            dirtyLocalRows.insert(integersIn: (lo - region.table.rowOffset)...(hi - region.table.rowOffset))
-                        }
-                    }
-                    collect(oldRows)
-                    collect(newRows)
-                    if !dirtyLocalRows.isEmpty {
-                        let cols = IndexSet(integersIn: 0..<region.table.numberOfColumns)
-                        region.table.reloadData(forRowIndexes: dirtyLocalRows, columnIndexes: cols)
-                    }
-                }
-                region.table.headerView?.needsDisplay = true
-            }
-            updateFillOptionsButton()
+            let oldRows = lastSelectedRows ?? model.rows
+            let oldCols = lastSelectedCols ?? model.columns
+            let oldAnchor = lastAnchor
+            applyFastSelectionUpdate(oldRows: oldRows, oldCols: oldCols, oldAnchor: oldAnchor)
         }
         revealActiveSearchMatchIfNeeded()
     }
@@ -3239,6 +4516,8 @@ final class FrozenGridView: NSView {
         super.layout()
         defer { regions.forEach { $0.table.resizeCellEditor() } }
         if regions.count == 1 {
+            freezeVerticalLine.isHidden = true
+            freezeHorizontalLine.isHidden = true
             regions[0].alignDocumentToHeader()
             regions[0].scroll.frame = bounds
             regions[0].scroll.hasHorizontalScroller = true
@@ -3274,6 +4553,20 @@ final class FrozenGridView: NSView {
             region.scroll.hasVerticalScroller = isBody || needsFrozenVerticalScroll
         }
         regions.forEach { $0.synchronizeHeaderHorizontalOffset() }
+        if model.frozenColumns > 0 && w > 0 {
+            freezeVerticalLine.frame = NSRect(x: w - 0.5, y: 0, width: 1.0, height: bounds.height)
+            freezeVerticalLine.isHidden = false
+            addSubview(freezeVerticalLine, positioned: .above, relativeTo: nil)
+        } else {
+            freezeVerticalLine.isHidden = true
+        }
+        if model.frozenRows > 0 && h > 0 {
+            freezeHorizontalLine.frame = NSRect(x: 0, y: h - 0.5, width: bounds.width, height: 1.0)
+            freezeHorizontalLine.isHidden = false
+            addSubview(freezeHorizontalLine, positioned: .above, relativeTo: nil)
+        } else {
+            freezeHorizontalLine.isHidden = true
+        }
         updateFillOptionsButton()
     }
     func sync(from index: Int) {
@@ -3295,15 +4588,16 @@ final class FrozenGridView: NSView {
 final class WorksheetScrollView: NSScrollView {
     weak var editor: GridEditorModel?
     override func magnify(with event: NSEvent) {
-        window?.makeFirstResponder(nil)
+        if let tv = documentView as? NSTableView, tv.editedRow >= 0 {
+            window?.makeFirstResponder(tv)
+        }
         if let editor { editor.setZoom(editor.zoom * (1 + event.magnification)) }
     }
     override func scrollWheel(with event: NSEvent) {
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
-            window?.makeFirstResponder(nil)
-            // NSEvent's positive vertical delta represents an upward wheel
-            // movement. Keep that direction intuitive for spreadsheet zoom:
-            // up enlarges, down reduces.
+            if let tv = documentView as? NSTableView, tv.editedRow >= 0 {
+                window?.makeFirstResponder(tv)
+            }
             if let editor { editor.setZoom(editor.zoom * exp(event.scrollingDeltaY * 0.01)) }
             return
         }
@@ -3342,22 +4636,26 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
     let range: Range<Int>
     let scroll = WorksheetScrollView()
     let table = CellGridTable()
+
+    override func responds(to aSelector: Selector) -> Bool {
+        if aSelector == #selector(NSTableViewDelegate.tableView(_:heightOfRow:)) {
+            return model.adaptiveRows
+        }
+        return super.responds(to: aSelector)
+    }
+
     init(_ model: GridEditorModel, rows: Range<Int>, columns: Range<Int>, header: Bool) {
         self.model = model; range = rows
         super.init()
         scroll.editor = model
         scroll.minMagnification = 0.5; scroll.maxMagnification = 2.5
-        table.editor = model; table.rowOffset = rows.lowerBound
+        table.editor = model; table.rowOffset = rows.lowerBound; table.columnOffset = columns.lowerBound
         table.delegate = self; table.dataSource = self
-        // macOS's automatic/inset NSTableView style adds a small top inset
-        // while the custom column header remains pinned at y=0. That makes
-        // the first row start underneath the header (only its lower strip is
-        // visible). A worksheet is a continuous grid, so use the edge-to-edge
-        // style and keep the header/body coordinates in the same origin.
         table.style = .fullWidth
         table.rowHeight = 29 * model.zoom; table.intercellSpacing = NSSize(width: model.zoom, height: model.zoom)
         table.gridStyleMask = [.solidHorizontalGridLineMask, .solidVerticalGridLineMask]
-        table.gridColor = .separatorColor; table.usesAlternatingRowBackgroundColors = true
+        table.gridColor = NSColor.separatorColor.withAlphaComponent(0.45)
+        table.usesAlternatingRowBackgroundColors = true
         table.columnAutoresizingStyle = .noColumnAutoresizing; table.allowsColumnReordering = false
         table.selectionHighlightStyle = .none
         table.focusRingType = .none
@@ -3370,8 +4668,8 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
             definition.maxWidth = (column < 0 ? 48 : 1000) * model.zoom
             definition.resizingMask = column < 0 ? [] : .userResizingMask
             definition.isEditable = column >= 0
-            let cell = NSTextFieldCell(textCell: "")
-            cell.font = .systemFont(ofSize: 12 * model.zoom); cell.lineBreakMode = .byTruncatingTail
+            let cell = ProSpreadsheetTextFieldCell(textCell: "")
+            cell.font = .systemFont(ofSize: 13.5 * model.zoom); cell.lineBreakMode = .byTruncatingTail
             cell.isScrollable = true; cell.isEditable = column >= 0
             definition.dataCell = cell; table.addTableColumn(definition)
         }
@@ -3422,7 +4720,7 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         let address = GridAddress(row: r, column: c)
         if let table = tableView as? CellGridTable,
            let marked = table.markedDisplayText(for: address) { return marked }
-        return address == model.anchor ? model.inputText(address) : model.text(address)
+        return address == model.anchor ? model.inputText(address) : model.formattedDisplayText(address)
     }
     func tableView(_ tableView: NSTableView, setObjectValue object: Any?, for tableColumn: NSTableColumn?, row: Int) {
         guard let c = Int(tableColumn?.identifier.rawValue ?? "-1"), c >= 0 else { return }
@@ -3433,27 +4731,59 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         return !model.isBusy
     }
     func tableView(_ tableView: NSTableView, willDisplayCell cell: Any, for tableColumn: NSTableColumn?, row: Int) {
-        guard let field = cell as? NSTextFieldCell, let c = Int(tableColumn?.identifier.rawValue ?? "-1") else { return }
+        guard let field = cell as? ProSpreadsheetTextFieldCell, let c = Int(tableColumn?.identifier.rawValue ?? "-1") else { return }
         let r = row + range.lowerBound
-        field.font = .systemFont(ofSize: 12 * model.zoom)
-        let selected = model.rows.contains(r) && (c < 0 || model.columns.contains(c))
-        let edited = model.changes[GridAddress(row: r, column: c)] != nil
+        field.zoomScale = model.zoom
+        if c < 0 {
+            field.font = .systemFont(ofSize: 12.0 * model.zoom)
+            field.isRowHeader = true
+            field.isRowSelected = model.rows.contains(r)
+            field.drawsBackground = false
+            field.usesSingleLineMode = true
+            field.isScrollable = true
+            field.wraps = false
+            return
+        }
         let address = GridAddress(row: r, column: c)
-        let searchMatch = model.searchMatchSet.contains(address)
-        let activeSearchMatch = model.activeSearchAddress == address
-        field.drawsBackground = selected || edited || searchMatch || c < 0
-        field.backgroundColor = activeSearchMatch ? NSColor.systemYellow.withAlphaComponent(0.62)
-            : selected ? NSColor.controlAccentColor.withAlphaComponent(0.22)
-            : searchMatch ? NSColor.systemYellow.withAlphaComponent(0.22)
-            : edited ? NSColor.systemOrange.withAlphaComponent(0.12) : .controlBackgroundColor
-        field.textColor = c < 0 ? .secondaryLabelColor : .labelColor
-        // Single-line mode also converts inserted/pasted newlines to spaces.
-        // Keep data cells multiline-capable; scrollability and truncation below
-        // still control the compact, non-editing presentation.
-        field.usesSingleLineMode = c < 0
-        field.isScrollable = !model.adaptiveRows || c < 0
-        field.wraps = model.adaptiveRows && c >= 0
-        field.lineBreakMode = model.adaptiveRows && c >= 0 ? .byWordWrapping : .byTruncatingTail
+        field.isRowHeader = false
+        field.isRowSelected = false
+        field.isActiveRow = model.highlightActiveRow && r == model.anchor.row
+        field.isEdited = model.changes[address] != nil
+        field.isFormulaCell = model.hasFormula(address)
+        field.isSearchMatch = model.searchMatchSet.contains(address)
+        field.isActiveSearchMatch = model.activeSearchAddress == address
+        if model.showsFormatting {
+            let style = model.resolvedCellStyle(address)
+            let role = model.lubanRowRole(r)
+            field.xlsxStyle = style
+            field.lubanRole = role
+            field.isLubanCommentCol = model.isLubanCommentColumn(c)
+            let editorPt = style?.fontSize ?? (role == .typeHeader ? 12.5 : 13.5)
+            field.font = ProSpreadsheetTextFieldCell.resolveCachedFont(
+                name: role == .typeHeader ? nil : style?.fontName,
+                size: editorPt * model.zoom,
+                bold: (style?.bold ?? false) || role == .varHeader,
+                italic: false,
+                monospaced: role == .typeHeader
+            ).font
+            if model.insertions.isEmpty, let merge = model.snapshot?.formatting.mergeRegion(at: address) {
+                field.isCoveredMergedCell = merge.origin != address
+            } else {
+                field.isCoveredMergedCell = false
+            }
+        } else {
+            field.xlsxStyle = nil
+            field.lubanRole = .normal
+            field.isLubanCommentCol = false
+            field.isCoveredMergedCell = false
+            field.font = .systemFont(ofSize: 13.5 * model.zoom)
+        }
+        field.wrapsLines = model.adaptiveRows
+        field.drawsBackground = false
+        field.usesSingleLineMode = false
+        field.isScrollable = !model.adaptiveRows
+        field.wraps = model.adaptiveRows
+        field.lineBreakMode = model.adaptiveRows ? .byWordWrapping : .byTruncatingTail
     }
 }
 
@@ -3462,411 +4792,485 @@ struct GridEditorPane: View {
     let title: String
     let exportAction: (() -> Void)?
     let showsSelectionBorder: Bool
+    var showsDocumentTitle: Bool = true
     @State private var formulaBarDraft = ""
     @State private var formulaBarAnchor = GridAddress(row: 0, column: 0)
     @FocusState private var formulaBarFocused: Bool
+    @FocusState private var searchFieldFocused: Bool
     @State private var showsColumnFilterPopover = false
+    @State private var showsJumpPopover = false
+    @State private var jumpInput = ""
     var body: some View {
         VStack(spacing: 0) {
-            // Native macOS Document Header Bar
-            HStack(spacing: 10) {
-                HStack(spacing: 9) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.accentColor.opacity(0.14))
-                        Image(systemName: "tablecells.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(.tint)
-                    }
-                    .frame(width: 28, height: 28)
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text(title)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Text(model.snapshot?.fileURL.lastPathComponent ?? "选择一张表")
-                            .font(.system(size: 14, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 8)
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    TextField("搜索当前表格", text: $model.searchText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .onSubmit { model.nextSearchMatch() }
-                        .help("搜索当前工作表中的单元格内容、公式或计算结果")
-                    if !model.searchText.isEmpty {
-                        Button { model.searchText = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12))
-                        }.buttonStyle(.plain).foregroundStyle(.secondary).help("清除搜索")
-                    }
-                    if !model.searchSummary.isEmpty {
-                        Text(model.searchSummary)
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
-                    Divider().frame(height: 12).opacity(0.45)
-                    Button { model.previousSearchMatch() } label: {
-                        Image(systemName: "chevron.up").font(.system(size: 10.5, weight: .semibold))
-                    }.buttonStyle(.plain)
-                        .disabled(model.searchMatches.isEmpty || model.isSearching)
-                        .help("上一个匹配")
-                    Button { model.nextSearchMatch() } label: {
-                        Image(systemName: "chevron.down").font(.system(size: 10.5, weight: .semibold))
-                    }.buttonStyle(.plain)
-                        .disabled(model.searchMatches.isEmpty || model.isSearching)
-                        .help("下一个匹配")
-                    Button { model.showsReplaceBar.toggle() } label: {
-                        Image(systemName: "arrow.2.squarepath")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(model.showsReplaceBar ? Color.accentColor : Color.secondary)
-                    }.buttonStyle(.plain)
-                        .keyboardShortcut("h", modifiers: .command)
-                        .help("查找与替换 (⌘H)")
-                }
-                .padding(.horizontal, 10).frame(width: 318, height: 28)
-                .background(.quaternary.opacity(0.65), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
-
-                DECTGlassContainer(spacing: 6) {
-                    HStack(spacing: 6) {
-                        Button { model.undo() } label: { Image(systemName: "arrow.uturn.backward") }
-                            .dectGlassButton(prominent: false)
-                            .controlSize(.small)
-                            .disabled(!model.canUndo || model.isBusy)
-                            .help("撤销 ⌘Z")
-                        Button("保存\(model.hasPendingChanges ? (model.dirtySheetCount > 1 ? "（\(model.dirtySheetCount)表）" : "（待存）") : "")") {
-                            commit(); model.save()
-                        }
-                        .dectGlassButton(prominent: true, tint: model.hasPendingChanges ? .orange : .accentColor)
-                        .controlSize(.small)
-                        .disabled(!model.hasPendingChanges || model.isBusy)
-                        Menu {
-                            Button("保存并导表") { commit(); model.save(afterSave: exportAction) }.disabled(exportAction == nil)
-                            Button("重新读取") { if let s = model.snapshot { model.load(s.fileURL, sheetPath: s.sheet.archivePath) } }.disabled(model.hasPendingChanges)
-                            Divider()
-                            Button("外部打开") { if let s = model.snapshot { NSWorkspace.shared.open(s.fileURL) } }
-                            Button("在 Finder 中显示") { if let s = model.snapshot { NSWorkspace.shared.activateFileViewerSelecting([s.fileURL]) } }
-                        } label: { Image(systemName: "ellipsis.circle") }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
-                            .frame(width: 24, height: 24)
-                            .disabled(model.isBusy || model.snapshot == nil)
-                    }
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.bar)
-
-            if model.showsReplaceBar, model.snapshot != nil {
-                Divider().opacity(0.45)
+            if showsDocumentTitle {
                 HStack(spacing: 8) {
-                    Image(systemName: "arrow.2.squarepath")
-                        .font(.system(size: 11.5, weight: .semibold))
+                    Image(systemName: "tablecells.fill")
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.tint)
-                    TextField("替换为…", text: $model.replaceText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .padding(.horizontal, 10).frame(height: 25)
-                        .background(.quaternary.opacity(0.55), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
-                        .onSubmit { model.replaceCurrentMatch() }
-                    Button("替换当前") { commit(); model.replaceCurrentMatch() }
-                        .dectGlassButton(prominent: false)
-                        .disabled(model.searchMatches.isEmpty || model.isBusy || model.isSearching)
-                    Button("全部替换") { commit(); model.replaceAllMatches() }
-                        .dectGlassButton(prominent: true)
-                        .disabled(model.searchMatches.isEmpty || model.isBusy || model.isSearching)
-                    Button { model.showsReplaceBar = false } label: {
-                        Image(systemName: "xmark.circle.fill").font(.system(size: 13))
-                    }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    Text(title)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    Text(model.snapshot?.fileURL.lastPathComponent ?? "选择一张表")
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer()
                 }
-                .controlSize(.small)
-                .padding(.horizontal, 14).padding(.vertical, 7)
-                .background(Color.accentColor.opacity(0.05))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                Divider().opacity(0.38)
             }
 
             if let snapshot = model.snapshot {
-                Divider().opacity(0.45)
-                // Apple Numbers-style Sheet Tab Pills
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(snapshot.sheets) { sheet in
-                            let selected = sheet == snapshot.sheet
-                            let dirty = model.hasDraft(forSheet: sheet.archivePath)
-                            Button {
-                                commitFormulaBar()
-                                model.load(snapshot.fileURL, sheetPath: sheet.archivePath)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Text(sheet.name)
-                                        .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
-                                        .lineLimit(1)
-                                    if dirty {
-                                        Circle().fill(Color.orange).frame(width: 6, height: 6)
+                // Unified Apple Numbers-Style Ribbon: Sheet Tabs + Grid Tools + Search + Zoom + Save
+                HStack(spacing: 7) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(snapshot.sheets) { sheet in
+                                let selected = sheet == snapshot.sheet
+                                let dirty = model.hasDraft(forSheet: sheet.archivePath)
+                                Button {
+                                    commitFormulaBar()
+                                    model.load(snapshot.fileURL, sheetPath: sheet.archivePath)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(sheet.name)
+                                            .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                                            .lineLimit(1)
+                                        if dirty {
+                                            Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 25)
+                                    .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.75))
+                                    .background {
+                                        if selected {
+                                            Capsule()
+                                                .fill(Color.accentColor.opacity(0.13))
+                                                .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 0.7))
+                                        } else {
+                                            Capsule().fill(Color.primary.opacity(0.04))
+                                        }
                                     }
                                 }
-                                .padding(.horizontal, 10)
-                                .frame(height: 24)
-                                .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.78))
-                                .background {
-                                    if selected {
-                                        Capsule()
-                                            .fill(Color.accentColor.opacity(0.14))
-                                            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.30), lineWidth: 0.75))
-                                    } else {
-                                        Capsule().fill(Color.primary.opacity(0.045))
-                                    }
-                                }
+                                .buttonStyle(.plain)
+                                .disabled(model.isBusy)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(model.isBusy)
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                }
-                .dectSoftScrollEdges(.horizontal)
-                .background(.bar.opacity(0.65))
+                    .frame(maxWidth: 210)
+                    .fixedSize(horizontal: snapshot.sheets.count <= 3, vertical: false)
 
-                // Formula & Cell Content Bar
+                    Divider().frame(height: 14).opacity(0.35)
+
+                    HStack(spacing: 5) {
+                        Menu {
+                            Button("一键冻结 Luban 表头（##）") { commit(); model.freezeLubanHeaders() }
+                            Divider()
+                            Button("指定冻结行、列…") { commit(); model.configureFreeze() }
+                            Button("冻结到当前单元格（含当前行列）") {
+                                commit()
+                                model.frozenRows = min(model.anchor.row + 1, model.rowCount - 1)
+                                model.frozenColumns = min(model.anchor.column + 1, model.columnCount - 1)
+                                model.revision += 1
+                            }
+                            Button("取消冻结") { model.frozenRows = 0; model.frozenColumns = 0; model.revision += 1 }
+                        } label: {
+                            Label(model.frozenRows + model.frozenColumns == 0 ? "冻结" : "冻结 \(model.frozenRows)×\(model.frozenColumns)", systemImage: "pin")
+                        }
+
+                        Menu("编辑") {
+                            Button("全选数据区 (⌘A)") { model.selectAllDataOrSheet() }
+                            Button("跳转到单元格/行号… (⌘G)") {
+                                jumpInput = model.anchor.reference
+                                showsJumpPopover = true
+                            }
+                            Divider()
+                            Button("向下填充 (⌘D)") { commitFormulaBar(); model.fillDownSelection() }.disabled(model.isBusy)
+                            Button("向右填充 (⌘R)") { commitFormulaBar(); model.fillRightSelection() }.disabled(model.isBusy)
+                            Button("克隆第 \(model.anchor.row + 1) 行到下方") { commitFormulaBar(); model.duplicateRowBelow(model.anchor.row) }.disabled(model.isBusy)
+                            Divider()
+                            Button("选中当前整行") { model.selectRows(model.anchor.row, extending: false) }
+                            Button("选中当前整列") { model.selectColumns(model.anchor.column, extending: false) }
+                            Button("复制选区 (⌘C)") { model.copy() }
+                            Button("粘贴 (⌘V)") { model.paste() }.disabled(model.isBusy)
+                        }
+
+                        Menu("排序筛选") {
+                            Button("按 \(GridAddress.columnName(model.anchor.column)) 列升序排序（跳过表头）") {
+                                commit(); model.sortColumn(model.anchor.column, ascending: true)
+                            }
+                            Button("按 \(GridAddress.columnName(model.anchor.column)) 列降序排序（跳过表头）") {
+                                commit(); model.sortColumn(model.anchor.column, ascending: false)
+                            }
+                            Divider()
+                            Button("查看 \(GridAddress.columnName(model.anchor.column)) 列高频值筛选…") {
+                                commit(); showsColumnFilterPopover = true
+                            }
+                        }
+                        .popover(isPresented: $showsColumnFilterPopover) {
+                            let col = model.anchor.column
+                            let values = model.columnQuickValues(for: col)
+                            VStack(alignment: .leading, spacing: 10) {
+                                GlassSheetHeader(
+                                    title: "\(GridAddress.columnName(col)) 列值分布",
+                                    subtitle: "点击任意值即可快速筛选定位",
+                                    symbol: "line.3.horizontal.decrease.circle"
+                                )
+                                if values.isEmpty {
+                                    Text("当前列暂无有效数据。").foregroundStyle(.secondary).font(.caption).padding(.vertical, 8)
+                                } else {
+                                    List(values, id: \.value) { item in
+                                        Button {
+                                            model.searchText = item.value
+                                            showsColumnFilterPopover = false
+                                        } label: {
+                                            HStack {
+                                                Text(item.value).lineLimit(1)
+                                                Spacer()
+                                                GlassStatusPill(text: "\(item.count) 行")
+                                            }
+                                        }.buttonStyle(.plain)
+                                    }
+                                    .listStyle(.inset)
+                                    .dectSoftScrollEdges(.vertical)
+                                    .frame(width: 290, height: 260)
+                                }
+                            }.padding(16)
+                        }
+
+                        Button {
+                            commit(); model.runHealthCheck()
+                        } label: {
+                            Label("体检", systemImage: "checkmark.shield")
+                        }
+                        .help("检查重复主键 ID、Luban ##type 类型不匹配和公式错误")
+                        .popover(isPresented: $model.showsHealthCheck) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                GlassSheetHeader(
+                                    title: "表格体检（\(model.healthIssues.count)）",
+                                    subtitle: "检查重复主键、Luban 类型与公式异常",
+                                    symbol: model.healthIssues.isEmpty ? "checkmark.shield.fill" : "exclamationmark.shield.fill",
+                                    tint: model.healthIssues.isEmpty ? .green : .orange,
+                                    trailing: AnyView(
+                                        Button("重新检查") { model.runHealthCheck() }
+                                            .dectGlassButton(prominent: false)
+                                            .controlSize(.small)
+                                    )
+                                )
+                                if model.healthIssues.isEmpty {
+                                    Label("未发现重复主键、类型冲突或公式错误", systemImage: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .dectGroupedCard(cornerRadius: 10, padding: 12)
+                                } else {
+                                    List(model.healthIssues) { issue in
+                                        Button {
+                                            model.jumpTo(issue.address)
+                                            model.showsHealthCheck = false
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack {
+                                                    GlassStatusPill(text: issue.kind, color: issue.kind == "重复主键" ? .red : .orange)
+                                                    Spacer()
+                                                    Text(issue.address.reference).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                                                }
+                                                Text(issue.detail).font(.system(size: 12.5)).lineLimit(2)
+                                            }
+                                            .padding(.vertical, 2)
+                                        }.buttonStyle(.plain)
+                                    }
+                                    .listStyle(.inset)
+                                    .dectSoftScrollEdges(.vertical)
+                                    .frame(width: 380, height: 280)
+                                }
+                            }.padding(16)
+                        }
+
+                        Menu("视图") {
+                            Toggle("显示 Excel 颜色与表头格式", isOn: $model.showsFormatting)
+                            Toggle("高亮当前活动行参考带", isOn: $model.highlightActiveRow)
+                            Divider()
+                            Button("适配列宽（当前列可双击列头边线）") { commit(); model.fitColumns() }
+                            Button("智能适配行高与列宽") { commit(); model.fitColumns(); model.adaptiveRows = true }
+                            Button(model.adaptiveRows ? "关闭自动换行与行高" : "自动换行与行高") { commit(); model.adaptiveRows.toggle() }
+                            Divider()
+                            Button("恢复默认行高、列宽") { commit(); model.resetCellLayout() }
+                        }.help("显示 Excel 原生单元格颜色/字体/边框与 Luban 表头着色；双击列标题分隔线可快速适配单列宽度")
+
+                        GlassFilterChip(label: "格式", isOn: $model.showsFormatting)
+                            .help("一键开关 Excel 单元格填充/字体/边框及 Luban 语义高亮")
+                    }
+                    .font(.system(size: 12.5, weight: .medium))
+
+                    Spacer(minLength: 4)
+
+                    // Compact Search Capsule
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        TextField("搜索 (⌘F)", text: $model.searchText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5))
+                            .focused($searchFieldFocused)
+                            .onSubmit { model.nextSearchMatch() }
+                        if !model.searchText.isEmpty {
+                            Button { model.searchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill").font(.system(size: 12))
+                            }.buttonStyle(.plain).foregroundStyle(.secondary)
+                        }
+                        if !model.searchSummary.isEmpty {
+                            Text(model.searchSummary)
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
+                        if !model.searchMatches.isEmpty {
+                            Button { model.previousSearchMatch() } label: {
+                                Image(systemName: "chevron.up").font(.system(size: 11, weight: .semibold))
+                            }.buttonStyle(.plain)
+                            Button { model.nextSearchMatch() } label: {
+                                Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold))
+                            }.buttonStyle(.plain)
+                        }
+                        Button { model.showsReplaceBar.toggle() } label: {
+                            Image(systemName: "arrow.2.squarepath")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(model.showsReplaceBar ? Color.accentColor : Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut("h", modifiers: .command)
+                        .help("查找与替换 (⌘H)")
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 145, idealWidth: 205, maxWidth: 225, minHeight: 27, maxHeight: 27)
+                    .background(Color.primary.opacity(0.045), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
+
+                    // Zoom Capsule
+                    HStack(spacing: 2) {
+                        Button { commit(); model.setZoom(model.zoom - 0.1) } label: {
+                            Image(systemName: "minus").font(.system(size: 10.5, weight: .bold))
+                                .frame(width: 19, height: 22)
+                        }.buttonStyle(.plain)
+                        Button { commit(); model.setZoom(1) } label: {
+                            Text("\(Int((model.zoom * 100).rounded()))%")
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .frame(width: 40, height: 22)
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击恢复 100% 缩放 · 共 \(snapshot.rowCount) 行 × \(snapshot.columnCount) 列")
+                        Button { commit(); model.setZoom(model.zoom + 0.1) } label: {
+                            Image(systemName: "plus").font(.system(size: 10.5, weight: .bold))
+                                .frame(width: 19, height: 22)
+                        }.buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.045), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6))
+
+                    // Undo + Save + More
+                    DECTGlassContainer(spacing: 5) {
+                        HStack(spacing: 5) {
+                            Button { model.undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                                .dectGlassButton(prominent: false)
+                                .controlSize(.small)
+                                .disabled(!model.canUndo || model.isBusy)
+                                .help("撤销 ⌘Z")
+                            if model.hasPendingChanges {
+                                Button("保存\(model.dirtySheetCount > 1 ? " (\(model.dirtySheetCount))" : "")") {
+                                    commit(); model.save()
+                                }
+                                .dectGlassButton(prominent: true, tint: .orange)
+                                .controlSize(.small)
+                                .disabled(model.isBusy)
+                            }
+                            Menu {
+                                Button("保存修改 (⌘S)") { commit(); model.save() }.disabled(!model.hasPendingChanges || model.isBusy)
+                                Button("保存并导表") { commit(); model.save(afterSave: exportAction) }.disabled(exportAction == nil)
+                                Button("重新读取") { if let s = model.snapshot { model.load(s.fileURL, sheetPath: s.sheet.archivePath) } }.disabled(model.hasPendingChanges)
+                                Divider()
+                                Button("外部打开") { if let s = model.snapshot { NSWorkspace.shared.open(s.fileURL) } }
+                                Button("在 Finder 中显示") { if let s = model.snapshot { NSWorkspace.shared.activateFileViewerSelecting([s.fileURL]) } }
+                            } label: { Image(systemName: "ellipsis.circle") }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .frame(width: 22, height: 22)
+                                .disabled(model.isBusy)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+
+                if model.showsReplaceBar {
+                    Divider().opacity(0.35)
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.2.squarepath")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.tint)
+                        TextField("替换为…", text: $model.replaceText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
+                            .padding(.horizontal, 10).frame(height: 26)
+                            .background(Color.primary.opacity(0.045), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
+                            .onSubmit { model.replaceCurrentMatch() }
+                        Button("替换当前") { commit(); model.replaceCurrentMatch() }
+                            .dectGlassButton(prominent: false)
+                            .disabled(model.searchMatches.isEmpty || model.isBusy || model.isSearching)
+                        Button("全部替换") { commit(); model.replaceAllMatches() }
+                            .dectGlassButton(prominent: true)
+                            .disabled(model.searchMatches.isEmpty || model.isBusy || model.isSearching)
+                        Button { model.showsReplaceBar = false } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 13))
+                        }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                    }
+                    .controlSize(.small)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(Color.accentColor.opacity(0.04))
+                }
+
+                Divider().opacity(0.38)
+
+                // Clean Edge-to-Edge Apple Numbers Formula & Live Selection Stats Bar
                 HStack(spacing: 8) {
-                    Text(model.selectionLabel)
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.tint)
-                        .padding(.horizontal, 9)
-                        .frame(minWidth: 68, minHeight: 25)
-                        .background(Color.accentColor.opacity(0.10), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.6))
-                    TextField("单元格内容或公式", text: $formulaBarDraft)
+                    Button {
+                        jumpInput = model.anchor.reference
+                        showsJumpPopover = true
+                    } label: {
+                        Text(model.selectionLabel)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.tint)
+                            .padding(.horizontal, 9)
+                            .frame(minWidth: 68, minHeight: 24)
+                            .background(Color.accentColor.opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut("g", modifiers: .command)
+                    .help("点击输入坐标或行号快速跳转 (⌘G)")
+                    .popover(isPresented: $showsJumpPopover) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.up.right.circle.fill")
+                                .foregroundStyle(.tint)
+                            TextField("如 F120 或行号 200", text: $jumpInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 13))
+                                .frame(width: 155)
+                                .onSubmit {
+                                    if model.parseAndJump(to: jumpInput) {
+                                        showsJumpPopover = false
+                                    }
+                                }
+                            Button("跳转") {
+                                if model.parseAndJump(to: jumpInput) {
+                                    showsJumpPopover = false
+                                }
+                            }
+                            .dectGlassButton(prominent: true)
+                            .controlSize(.small)
+                        }
+                        .padding(12)
+                    }
+
+                    Text("fx")
+                        .font(.system(size: 13, weight: .semibold, design: .serif).italic())
+                        .foregroundStyle(model.hasFormula(model.anchor) ? Color.green : Color.secondary.opacity(0.65))
+                    TextField("输入单元格内容或公式…", text: $formulaBarDraft)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
-                        .padding(.horizontal, 9).frame(height: 26)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(formulaBarFocused ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.12), lineWidth: formulaBarFocused ? 1.2 : 0.75)
-                        )
+                        .font(.system(size: 13.5))
                         .focused($formulaBarFocused)
                         .onSubmit { commitFormulaBar(); commit() }
                         .onChange(of: formulaBarFocused) { _, focused in
                             if !focused { commitFormulaBar() }
                         }
-                        .help("选中公式单元格时显示完整公式；回车或失焦后提交（支持整句单次撤销）")
                         .disabled(model.isBusy)
-                    Button { commitFormulaBar(); commit() } label: { Image(systemName: "checkmark") }
-                        .dectGlassButton(prominent: false)
-                        .controlSize(.small)
-                        .help("应用到选中的起始单元格")
-                    Button { commitFormulaBar(); commit(); model.showingFullContent = true } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    }
-                    .dectGlassButton(prominent: false)
-                    .controlSize(.small)
-                    .help("展开查看当前单元格的完整内容")
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 8)
-                .background(.bar.opacity(0.65))
 
-                Divider().opacity(0.5)
-
-                // Micro Utility & Zoom Bar
-                HStack(spacing: 8) {
-                    Menu {
-                        Button("一键冻结 Luban 表头（##）") { commit(); model.freezeLubanHeaders() }
-                        Divider()
-                        Button("指定冻结行、列…") { commit(); model.configureFreeze() }
-                        Button("冻结到当前单元格（含当前行列）") {
-                            commit()
-                            model.frozenRows = min(model.anchor.row + 1, model.rowCount - 1)
-                            model.frozenColumns = min(model.anchor.column + 1, model.columnCount - 1)
-                            model.revision += 1
-                        }
-                        Button("取消冻结") { model.frozenRows = 0; model.frozenColumns = 0; model.revision += 1 }
-                    } label: {
-                        Label(model.frozenRows + model.frozenColumns == 0 ? "冻结" : "冻结 \(model.frozenRows) 行 · \(model.frozenColumns) 列", systemImage: "pin")
-                    }
-                    Menu("选择") {
-                        Button("选中当前整行") { model.selectRows(model.anchor.row, extending: false) }
-                        Button("选中当前整列") { model.selectColumns(model.anchor.column, extending: false) }
-                        Button("复制当前整行") { model.selectRows(model.anchor.row, extending: false); model.copy() }
-                        Button("复制当前整列") { model.selectColumns(model.anchor.column, extending: false); model.copy() }
-                    }
-                    Menu("排序与筛选") {
-                        Button("按 \(GridAddress.columnName(model.anchor.column)) 列升序排序（跳过表头）") {
-                            commit(); model.sortColumn(model.anchor.column, ascending: true)
-                        }
-                        Button("按 \(GridAddress.columnName(model.anchor.column)) 列降序排序（跳过表头）") {
-                            commit(); model.sortColumn(model.anchor.column, ascending: false)
-                        }
-                        Divider()
-                        Button("查看 \(GridAddress.columnName(model.anchor.column)) 列高频值筛选…") {
-                            commit(); showsColumnFilterPopover = true
-                        }
-                    }
-                    .popover(isPresented: $showsColumnFilterPopover) {
-                        let col = model.anchor.column
-                        let values = model.columnQuickValues(for: col)
-                        VStack(alignment: .leading, spacing: 10) {
-                            GlassSheetHeader(
-                                title: "\(GridAddress.columnName(col)) 列值分布",
-                                subtitle: "点击任意值即可快速筛选定位",
-                                symbol: "line.3.horizontal.decrease.circle"
-                            )
-                            if values.isEmpty {
-                                Text("当前列暂无有效数据。").foregroundStyle(.secondary).font(.caption).padding(.vertical, 8)
-                            } else {
-                                List(values, id: \.value) { item in
-                                    Button {
-                                        model.searchText = item.value
-                                        showsColumnFilterPopover = false
-                                    } label: {
-                                        HStack {
-                                            Text(item.value).lineLimit(1)
-                                            Spacer()
-                                            GlassStatusPill(text: "\(item.count) 行")
-                                        }
-                                    }.buttonStyle(.plain)
-                                }
-                                .listStyle(.inset)
-                                .dectSoftScrollEdges(.vertical)
-                                .frame(width: 290, height: 260)
+                    if let stats = model.selectionStats {
+                        Button {
+                            if stats.numericCount > 0 {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(GridSelectionStats.fmt(stats.sum), forType: .string)
+                                model.message = "已复制选区求和结果：\(GridSelectionStats.fmt(stats.sum))"
+                                model.isError = false
                             }
-                        }.padding(16)
-                    }
-                    Button {
-                        commit(); model.runHealthCheck()
-                    } label: {
-                        Label("表格体检", systemImage: "checkmark.shield")
-                    }
-                    .help("检查重复主键 ID、Luban ##type 类型不匹配和公式错误")
-                    .popover(isPresented: $model.showsHealthCheck) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            GlassSheetHeader(
-                                title: "表格体检（\(model.healthIssues.count)）",
-                                subtitle: "检查重复主键、Luban 类型与公式异常",
-                                symbol: model.healthIssues.isEmpty ? "checkmark.shield.fill" : "exclamationmark.shield.fill",
-                                tint: model.healthIssues.isEmpty ? .green : .orange,
-                                trailing: AnyView(
-                                    Button("重新检查") { model.runHealthCheck() }
-                                        .dectGlassButton(prominent: false)
-                                        .controlSize(.small)
-                                )
-                            )
-                            if model.healthIssues.isEmpty {
-                                Label("未发现重复主键、类型冲突或公式错误", systemImage: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .dectGroupedCard(cornerRadius: 10, padding: 12)
-                            } else {
-                                List(model.healthIssues) { issue in
-                                    Button {
-                                        model.jumpTo(issue.address)
-                                        model.showsHealthCheck = false
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            HStack {
-                                                GlassStatusPill(text: issue.kind, color: issue.kind == "重复主键" ? .red : .orange)
-                                                Spacer()
-                                                Text(issue.address.reference).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                            }
-                                            Text(issue.detail).font(.caption).lineLimit(2)
-                                        }
-                                        .padding(.vertical, 2)
-                                    }.buttonStyle(.plain)
+                        } label: {
+                            HStack(spacing: 6) {
+                                if stats.numericCount > 0 {
+                                    Text("计数 \(stats.nonEmptyCount)")
+                                    Text("·").foregroundStyle(.quaternary)
+                                    Text("求和 \(GridSelectionStats.fmt(stats.sum))")
+                                        .fontWeight(.semibold)
+                                        .foregroundStyle(.primary)
+                                    Text("·").foregroundStyle(.quaternary)
+                                    Text("均值 \(GridSelectionStats.fmt(stats.average))")
+                                } else {
+                                    Text("非空 \(stats.nonEmptyCount) / \(stats.cellCount) 格")
                                 }
-                                .listStyle(.inset)
-                                .dectSoftScrollEdges(.vertical)
-                                .frame(width: 380, height: 280)
                             }
-                        }.padding(16)
-                    }
-                    Menu("自适应") {
-                        Button("智能适配行高与列宽") { commit(); model.fitColumns(); model.adaptiveRows = true }
-                        Button("仅适配列宽") { commit(); model.fitColumns() }
-                        Button(model.adaptiveRows ? "关闭自动换行与行高" : "自动换行与行高") { commit(); model.adaptiveRows.toggle() }
-                        Divider()
-                        Button("恢复默认行高、列宽") { commit(); model.resetCellLayout() }
-                    }.help("列宽 120～360，行高最多 96；超长内容可在内容栏右侧展开查看")
-                    Spacer()
-                    HStack(spacing: 4) {
-                        Button { commit(); model.setZoom(model.zoom - 0.1) } label: {
-                            Image(systemName: "minus").font(.system(size: 10, weight: .bold))
-                                .frame(width: 20, height: 20)
-                        }.buttonStyle(.plain)
-                        Button { commit(); model.setZoom(1) } label: {
-                            Text("\(Int((model.zoom * 100).rounded()))%")
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .frame(width: 38, height: 20)
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(Color.primary.opacity(0.05), in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .help("点击恢复 100% 缩放")
-                        Button { commit(); model.setZoom(model.zoom + 0.1) } label: {
-                            Image(systemName: "plus").font(.system(size: 10, weight: .bold))
-                                .frame(width: 20, height: 20)
-                        }.buttonStyle(.plain)
+                        .help(stats.numericCount > 0
+                              ? "选区 \(stats.cellCount) 格 · 非空 \(stats.nonEmptyCount) · 数值 \(stats.numericCount) · 求和 \(GridSelectionStats.fmt(stats.sum)) · 均值 \(GridSelectionStats.fmt(stats.average)) · 最小 \(GridSelectionStats.fmt(stats.minVal)) · 最大 \(GridSelectionStats.fmt(stats.maxVal))（点击复制求和）"
+                              : "选区共 \(stats.cellCount) 个单元格，其中非空 \(stats.nonEmptyCount) 个")
+                        .fixedSize()
+                    } else {
+                        Text("\(snapshot.rowCount)行 × \(snapshot.columnCount)列")
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                            .fixedSize()
                     }
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(.quaternary.opacity(0.55), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6))
+
+                    if formulaBarDraft != model.inputText(formulaBarAnchor) {
+                        Button { commitFormulaBar(); commit() } label: {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 14.5))
+                                .foregroundStyle(.green)
+                        }
+                        .buttonStyle(.plain)
+                        .help("提交修改")
+                    }
+                    Button { commitFormulaBar(); commit(); model.showingFullContent = true } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("展开查看当前单元格完整内容")
                 }
-                .controlSize(.small)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(.bar.opacity(0.35))
 
                 Divider().opacity(0.45)
                 CellGrid(model: model)
-                Divider().opacity(0.45)
-
-                // Compact Status & Clipboard Strip
-                HStack(spacing: 10) {
-                    GlassStatusPill(text: "\(snapshot.rowCount) 行 · \(snapshot.columnCount) 列", symbol: "grid")
-                    Text("拖动选区右下角小方块可填充")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("复制选区") { model.copy() }
-                        .dectGlassButton(prominent: false)
-                        .help("拖选或 Shift 点击选择范围 · ⌘C")
-                    Button("粘贴") { model.paste() }
-                        .dectGlassButton(prominent: false)
-                        .disabled(model.isBusy)
-                        .help("从选区左上角粘贴 · ⌘V")
-                }
-                .controlSize(.small)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(.bar)
             } else if model.isBusy {
                 Spacer(); ProgressView("正在读取表格…"); Spacer()
             } else {
                 ContentUnavailableView("选择一张表", systemImage: "tablecells", description: Text("从左侧选择表格，或打开另一项目的同名表并排编辑。"))
             }
             if let message = model.message {
-                Divider().opacity(0.4)
+                Divider().opacity(0.38)
                 HStack(spacing: 6) {
                     Image(systemName: model.isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(model.isError ? Color.red : Color.secondary)
                     Text(message)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(model.isError ? Color.red : Color.secondary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .background(model.isError ? Color.red.opacity(0.08) : Color.clear)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(model.isError ? Color.red.opacity(0.07) : Color.clear)
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
@@ -3911,15 +5315,15 @@ struct GridEditorPane: View {
             }
         }
         .onAppear { syncFormulaBar() }
-        .onChange(of: model.anchor) { _, _ in
+        .onChange(of: model.uiSelectionTick) { _, _ in
             if formulaBarFocused { commitFormulaBar() }
             syncFormulaBar()
         }
         .onChange(of: model.revision) { _, _ in
             if !formulaBarFocused { syncFormulaBar() }
         }
-        .onChange(of: model.selectionRevision) { _, _ in
-            if !formulaBarFocused { syncFormulaBar() }
+        .onChange(of: model.focusSearchTrigger) { _, _ in
+            searchFieldFocused = true
         }
         .onChange(of: model.searchText) { _, _ in model.refreshSearch() }
     }

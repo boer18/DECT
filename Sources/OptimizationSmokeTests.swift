@@ -162,7 +162,85 @@ enum OptimizationSmokeTests {
                                         diffFile.differences[0].new == "LegendarySword",
                                         "单遍 SAX 表格对比差异检测失败")
 
-        print("全套 P0/P1/P2 优化回归通过：可重入写锁、动态 sheet2.xml 多语言读写、单遍 SAX 解析、Luban 冻结/体检/列排序、查找替换、跨 Sheet 暂存与保存、排期 PNG/CSV 导出及单遍 SAX 差异对比全部正常。")
+        // 6. XLSX Style & Theme Parser + Column Widths + Merges + Pro Spreadsheet Operations
+        let themeData = Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme">
+          <a:themeElements>
+            <a:clrScheme name="Office">
+              <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+              <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+              <a:dk2><a:srgbClr val="44546A"/></a:dk2>
+              <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+              <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+              <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+              <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+              <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+              <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+              <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+              <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+              <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+            </a:clrScheme>
+          </a:themeElements>
+        </a:theme>
+        """.utf8)
+        let stylesData = Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <fonts count="2">
+            <font><sz val="10"/><name val="宋体-简"/></font>
+            <font><b/><i/><sz val="14"/><name val="Arial"/><color rgb="FFFFFFFF"/></font>
+          </fonts>
+          <fills count="3">
+            <fill><patternFill patternType="none"/></fill>
+            <fill><patternFill patternType="gray125"/></fill>
+            <fill><patternFill patternType="solid"><fgColor theme="4" tint="0.4"/></patternFill></fill>
+          </fills>
+          <borders count="2">
+            <border><left/><right/><top/><bottom/></border>
+            <border><left style="medium"><color rgb="FF224488"/></left><right style="thin"/><top style="thin"/><bottom style="medium"/></border>
+          </borders>
+          <cellXfs count="2">
+            <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+            <xf numFmtId="10" fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+              <alignment horizontal="center" wrapText="1"/>
+            </xf>
+          </cellXfs>
+        </styleSheet>
+        """.utf8)
+        let parsedTheme = XLSXStyleParser.parseThemeColors(themeData)
+        let parsedStyles = XLSXStyleParser.parseStyles(stylesData, themeRGB: parsedTheme)
+        try WorkspaceSmokeTests.require(parsedStyles.count == 2 &&
+                                        parsedStyles[0].fontName == "宋体-简" &&
+                                        parsedStyles[0].fontSize >= 13.0 &&
+                                        parsedStyles[1].fontName == "Arial" &&
+                                        parsedStyles[1].bold && parsedStyles[1].italic &&
+                                        parsedStyles[1].fillRGBA != nil && parsedStyles[1].borders.left != nil &&
+                                        parsedStyles[1].alignment == .center,
+                                        "XLSXStyleParser 主题色/Tint/字体族/字号保底/填充/边框解析失败")
+        let songResolved = XLSXStyleParser.resolveFont(name: "宋体-简", size: 13.5, bold: false, italic: true, monospaced: false)
+        let arialResolved = XLSXStyleParser.resolveFont(name: "Arial", size: 14.0, bold: true, italic: true, monospaced: false)
+        try WorkspaceSmokeTests.require(songResolved.font.pointSize == 13.5 && songResolved.needsSyntheticOblique &&
+                                        arialResolved.font.fontDescriptor.symbolicTraits.contains(.italic) && !arialResolved.needsSyntheticOblique,
+                                        "XLSXStyleParser 原生中英文字体样式与斜体解析失败")
+        try WorkspaceSmokeTests.require(XLSXStyleParser.formatNumericDisplay("0.125", numFmtId: 10, formatCode: nil) == "12.50%",
+                                        "XLSXStyleParser 百分比数值格式化失败")
+
+        // Pro spreadsheet shortcuts & live selection stats (column B has sorted IDs 10, 10, 20 -> sum 40)
+        editor.load(multiFile, sheetPath: "xl/worksheets/sheet1.xml"); try waitEditor()
+        editor.select(row: 2, column: 1, extending: false)
+        editor.select(row: 4, column: 1, extending: true)
+        let stats = editor.selectionStats
+        try WorkspaceSmokeTests.require(stats != nil && stats!.numericCount == 3 && abs(stats!.sum - 40) < 0.001,
+                                        "实时选区统计（计数/求和/均值）计算失败")
+        editor.duplicateRowBelow(2)
+        try WorkspaceSmokeTests.require(editor.text(GridAddress(row: 3, column: 1)) == editor.text(GridAddress(row: 2, column: 1)),
+                                        "克隆配置行到下方失败")
+        editor.undo()
+        try WorkspaceSmokeTests.require(editor.parseAndJump(to: "C3") && editor.anchor == GridAddress(row: 2, column: 2),
+                                        "快速单元格跳转 (C3) 失败")
+
+        print("全套 P0/P1/P2 优化及专业表格引擎回归通过：可重入写锁、动态 sheet2.xml 多语言读写、单遍 SAX 解析、XLSX 样式/主题色/百分比、实时选区统计、克隆行、快速跳转、Luban 冻结/体检/列排序、查找替换、跨 Sheet 暂存与保存、排期导出及差异对比全部正常。")
     }
 
     private static func buildSyntheticWorkbook(

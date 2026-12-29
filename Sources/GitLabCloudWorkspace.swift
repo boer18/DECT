@@ -446,19 +446,19 @@ private struct CloudAudioView: View {
             }
             .buttonStyle(.plain)
             if let row = player.current {
-                Text(row.name).font(.system(size: 12.5, weight: .semibold)).lineLimit(1).frame(maxWidth: 210, alignment: .leading)
+                Text(row.name).font(.system(size: 13.5, weight: .semibold)).lineLimit(1).frame(maxWidth: 210, alignment: .leading)
                 if player.isPreparing { ProgressView().controlSize(.small); Text("正在下载并读取音频…").foregroundStyle(.secondary) }
                 else {
-                    Text(time(player.position)).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                    Text(time(player.position)).font(.system(size: 12).monospacedDigit()).foregroundStyle(.secondary)
                     Slider(value: Binding(get: { player.position }, set: player.seek), in: 0...max(0.01, player.duration))
                         .accessibilityLabel("试听进度")
                         .controlSize(.small)
-                    Text(time(player.duration)).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
-                    Image(systemName: "speaker.wave.2").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Text(time(player.duration)).font(.system(size: 12).monospacedDigit()).foregroundStyle(.secondary)
+                    Image(systemName: "speaker.wave.2").font(.system(size: 12)).foregroundStyle(.secondary)
                     Slider(value: $player.volume, in: 0...1).accessibilityLabel("试听音量").controlSize(.small).frame(width: 80)
                 }
             } else {
-                Text("选择一行开始试听云端音频").font(.system(size: 12)).foregroundStyle(.secondary)
+                Text("选择一行开始试听云端音频").font(.system(size: 13)).foregroundStyle(.secondary)
             }
             Spacer()
             if player.isResolvingImport || player.isWriting { ProgressView().controlSize(.small) }
@@ -471,7 +471,7 @@ private struct CloudAudioView: View {
                 }
             }
         }
-        .font(.caption)
+        .font(.system(size: 12.5))
         .padding(.horizontal, 16)
         .frame(height: 46)
         .dectGlass(.regular, in: Capsule())

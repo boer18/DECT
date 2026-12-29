@@ -1150,10 +1150,10 @@ struct ActivityScheduleWorkspaceView: View {
     @StateObject private var scrollSync = VerticalScrollSync()
 
     // Generous, comfortable sizing for effortless reading
-    private let sidebarWidth: CGFloat = 278
-    private let headerHeight: CGFloat = 60
-    private let holidayBandHeight: CGFloat = 42
-    private let laneHeight: CGFloat = 46
+    private let sidebarWidth: CGFloat = 286
+    private let headerHeight: CGFloat = 62
+    private let holidayBandHeight: CGFloat = 44
+    private let laneHeight: CGFloat = 48
     private let footerHeight: CGFloat = 34
 
     var body: some View {
@@ -1442,7 +1442,7 @@ struct ActivityScheduleWorkspaceView: View {
                 }
                 .padding(.horizontal, 10)
                 .frame(width: sidebarWidth, height: headerHeight)
-                .background(.bar)
+                .background(Color(nsColor: .controlBackgroundColor))
 
                 Divider()
 
@@ -1857,44 +1857,44 @@ private struct LeftLaneCellView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     Text(lane.title)
-                        .font(.system(size: 13, weight: isSelected || lane.isModified ? .bold : .semibold))
+                        .font(.system(size: 13.5, weight: isSelected || lane.isModified ? .bold : .semibold))
                         .foregroundStyle(lane.isRetired ? .secondary : .primary)
                         .lineLimit(1)
                     if lane.isModified {
                         Text("已改")
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
                             .background(Color.orange, in: Capsule())
                             .help("该排期有尚未写回配置表的改动")
                     }
                     if lane.group == .permanent {
                         Text("∞ 常驻")
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(accent)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
                             .background(accent.opacity(0.15), in: Capsule())
                     }
                     if lane.isRetired {
                         Text("已停")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
                             .background(Color.secondary.opacity(0.15), in: Capsule())
                     }
                 }
                 HStack(spacing: 5) {
                     Text(lane.badge)
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
                     Text(lane.subtitle)
-                        .font(.system(size: 11))
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -2050,20 +2050,20 @@ private struct ShieldManagerPopover: View {
         )) {
             HStack(spacing: 6) {
                 Text("#\(item.configID)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.secondary)
-                    .frame(width: 44, alignment: .leading)
+                    .frame(width: 48, alignment: .leading)
                 Text(item.name)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .lineLimit(1)
                 Spacer()
                 if isRetired {
                     Text(item.retiredStatusLabel() ?? "已结束")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.orange)
                 } else {
                     Text(item.subtitleSummary)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -2088,12 +2088,12 @@ private struct ScheduleInspectorPanel: View {
                 HStack(alignment: .top, spacing: 8) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.tableKind.displayName)
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.secondary)
                         Text(item.name)
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: 15.5, weight: .bold))
                         Text(item.sourceRowIndex.map { "原表第 \($0 + 1) 行 · ID \(item.configID)" } ?? "新增排期（尚未写回）· ID \(item.configID)")
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 12.5))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -2113,17 +2113,17 @@ private struct ScheduleInspectorPanel: View {
                     VStack(alignment: .leading, spacing: 7) {
                         HStack {
                             Text(item.isPermanent ? "常驻持续活动" : (item.isOneShot ? "当前选中排期" : "当前选中第 \(occ.occurrenceIndex + 1) 期"))
-                                .font(.system(size: 11.5, weight: .bold))
+                                .font(.system(size: 12.5, weight: .bold))
                                 .foregroundStyle(Color.accentColor)
                             Spacer()
                             GlassStatusPill(text: item.isPermanent ? "∞ 持续" : "\(occ.durationDays) 天", color: .accentColor)
                         }
                         if item.isPermanent {
                             Text("自 \(occ.startDay.displayYMD)（周\(occ.startDay.weekdayShortZH)）起长期持续开启")
-                                .font(.system(size: 11.5, design: .monospaced))
+                                .font(.system(size: 12.5, design: .monospaced))
                         } else {
                             Text("\(occ.startDay.displayYMD)（周\(occ.startDay.weekdayShortZH)）~ \(occ.endDay.displayYMD)（周\(occ.endDay.weekdayShortZH)）")
-                                .font(.system(size: 11.5, design: .monospaced))
+                                .font(.system(size: 12.5, design: .monospaced))
                         }
                         if !item.isOneShot {
                             Button {

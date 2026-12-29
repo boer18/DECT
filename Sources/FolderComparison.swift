@@ -799,18 +799,18 @@ private enum ComparisonCanvasMetrics {
     static let columnWidth: CGFloat = 150
     static let minimumColumnWidth: CGFloat = 80
     static let maximumColumnWidth: CGFloat = 800
-    static let headerHeight: CGFloat = 28
-    static let rowHeight: CGFloat = 58
+    static let headerHeight: CGFloat = 30
+    static let rowHeight: CGFloat = 62
     static let horizontalInset: CGFloat = 6
     static let verticalInset: CGFloat = 5
 }
 
 final class ComparisonTableContentView: NSView {
-    private static let headerFont = NSFont.systemFont(ofSize: 12, weight: .medium)
-    private static let bodyFont = NSFont.systemFont(ofSize: 12)
-    private static let badgeFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
-    private static let diffFont = NSFont.systemFont(ofSize: 11)
-    private static let diffArrowFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+    private static let headerFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+    private static let bodyFont = NSFont.systemFont(ofSize: 13.5)
+    private static let badgeFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+    private static let diffFont = NSFont.systemFont(ofSize: 12.5)
+    private static let diffArrowFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
     private static let leftParagraph: NSParagraphStyle = {
         let p = NSMutableParagraphStyle(); p.alignment = .left; p.lineBreakMode = .byTruncatingTail; return p
     }()
@@ -1495,7 +1495,7 @@ struct FolderComparisonView: View {
                         .help("默认按内容识别行列增删；启用后进一步按唯一 ID/key 匹配重排的数据行。更改后需重新对比。")
                     Spacer()
                     Label("已检查 \(model.checkedCount)/\(model.reviewFiles.count)", systemImage: model.checkedCount == model.reviewFiles.count && !model.reviewFiles.isEmpty ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .font(.system(size: 12.5, weight: .medium).monospacedDigit())
                         .foregroundStyle(model.checkedCount == model.reviewFiles.count && !model.reviewFiles.isEmpty ? .green : .secondary)
                     ProgressView(value: model.checkedProgress).frame(width: 84)
                     ForEach(ComparisonStatus.allCases, id: \.self) { s in
@@ -1509,60 +1509,64 @@ struct FolderComparisonView: View {
                         .controlSize(.small)
                         .disabled(model.files.isEmpty || model.isRunning)
                 }
-                .font(.system(size: 12))
+                .font(.system(size: 12.5))
 
                 if model.isRunning { ProgressView(value: model.progress) }
                 if !model.status.isEmpty {
                     Text(model.status)
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(.bar)
+            .background(Color.primary.opacity(0.022))
 
-            Divider().opacity(0.5)
+            Divider().opacity(0.45)
 
-            GeometryReader { geometry in
-                HSplitView {
-                    VStack(spacing: 0) {
-                        GlassSearchField(placeholder: "搜索文件名或路径", text: $model.query)
-                            .padding(10)
-                        Divider().opacity(0.45)
-                        List(selection: Binding(get: { model.selectedID }, set: { model.select($0) })) {
-                            ForEach(model.visibleFiles) { file in
-                                HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(file.relativePath)
-                                            .lineLimit(2)
-                                            .font(.system(size: 12, weight: .medium))
-                                        Text("\(file.status.rawValue) · \(file.differences.count) 处差异")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(file.status.color)
-                                    }
-                                    Spacer()
-                                    if model.isChecked(file) {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(.green)
-                                    }
+            DECTCardSplitView(
+                storageKey: "comparisonWorkspaceSidebarWidth",
+                defaultWidth: 280,
+                minWidth: 240,
+                maxWidth: 380,
+                gap: 1,
+                showsHairlineInZeroGap: true
+            ) {
+                VStack(spacing: 0) {
+                    GlassSearchField(placeholder: "搜索文件名或路径", text: $model.query)
+                        .padding(10)
+                    Divider().opacity(0.45)
+                    List(selection: Binding(get: { model.selectedID }, set: { model.select($0) })) {
+                        ForEach(model.visibleFiles) { file in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(file.relativePath)
+                                        .lineLimit(2)
+                                        .font(.system(size: 13, weight: .medium))
+                                    Text("\(file.status.rawValue) · \(file.differences.count) 处差异")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(file.status.color)
                                 }
-                                .padding(.vertical, 3)
-                                .tag(file.id)
+                                Spacer()
+                                if model.isChecked(file) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.green)
+                                }
                             }
+                            .padding(.vertical, 3)
+                            .tag(file.id)
                         }
-                        .listStyle(.sidebar)
-                        .scrollContentBackground(.hidden)
-                        .dectSoftScrollEdges(.vertical)
                     }
-                    .background {
-                        MacOSVibrantBackdrop(material: .sidebar, blendingMode: .withinWindow)
-                    }
-                    .frame(minWidth: 240, idealWidth: 280, maxWidth: 380, maxHeight: .infinity)
-                    detail.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                }.frame(width: geometry.size.width, height: geometry.size.height)
+                    .listStyle(.sidebar)
+                    .scrollContentBackground(.hidden)
+                    .dectSoftScrollEdges(.vertical)
+                }
+                .background(Color.primary.opacity(0.02))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } detail: {
+                detail.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
@@ -1583,7 +1587,7 @@ struct FolderComparisonView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack { Text(old ? "历史版本" : "当前版本").font(.headline); Button("选择文件夹…") { model.choose(old: old) }.disabled(model.isRunning) }
             Text((old ? model.oldRoot : model.newRoot)?.path ?? "选择包含配置表的文件夹，支持子目录")
-                .font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+                .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -1598,8 +1602,8 @@ struct FolderComparisonView: View {
                 if model.isLoadingGitHistory { ProgressView().controlSize(.small) }
             }
             if let repository = model.gitRepository {
-                Text("仓库：\(repository.repositoryRoot.path)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                Text("表目录：\(repository.dataRelativePath)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Text("仓库：\(repository.repositoryRoot.path)").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                Text("表目录：\(repository.dataRelativePath)").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
             }
             HStack(spacing: 8) {
                 Picker("分支", selection: $model.selectedGitBranchRef) {
@@ -1625,10 +1629,10 @@ struct FolderComparisonView: View {
             }
             if let commit = model.selectedGitCommit {
                 Text("历史版本：\(commit.shortHash) · \(commit.dateText) · \(commit.subject)")
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
             }
             if let error = model.gitError {
-                Text(error).font(.caption2).foregroundStyle(.red).lineLimit(2).textSelection(.enabled)
+                Text(error).font(.system(size: 12)).foregroundStyle(.red).lineLimit(2).textSelection(.enabled)
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1639,24 +1643,24 @@ struct FolderComparisonView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     Text(file.relativePath)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 14.5, weight: .semibold))
                         .lineLimit(1)
                     Spacer()
                     HStack(spacing: 4) {
                         Button { model.adjustComparisonZoom(-0.1) } label: {
-                            Image(systemName: "minus").font(.system(size: 10, weight: .bold))
-                                .frame(width: 20, height: 20)
+                            Image(systemName: "minus").font(.system(size: 10.5, weight: .bold))
+                                .frame(width: 20, height: 22)
                         }.buttonStyle(.plain)
                         Button { model.resetComparisonZoom() } label: {
                             Text("\(Int(model.comparisonZoom * 100))%")
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .frame(width: 38, height: 20)
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .frame(width: 40, height: 22)
                         }
                         .buttonStyle(.plain)
                         .help("点击恢复 100%；也可以用触控板捏合，或按住 ⌘ 滚轮缩放")
                         Button { model.adjustComparisonZoom(0.1) } label: {
-                            Image(systemName: "plus").font(.system(size: 10, weight: .bold))
-                                .frame(width: 20, height: 20)
+                            Image(systemName: "plus").font(.system(size: 10.5, weight: .bold))
+                                .frame(width: 20, height: 22)
                         }.buttonStyle(.plain)
                     }
                     .padding(.horizontal, 6).padding(.vertical, 2)
@@ -1691,7 +1695,7 @@ struct FolderComparisonView: View {
                     GlassStatusPill(text: "删除 \(file.removedCount)", symbol: "minus", color: .red)
                     GlassStatusPill(text: "修改 \(file.modifiedCount)", symbol: "pencil", color: .purple)
                     Text("共 \(file.differences.count) 处 · 修改显示旧值 ↓ 新值")
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        .font(.system(size: 12.5)).foregroundStyle(.secondary)
                     Spacer()
                     if let index = model.selectedIndex {
                         GlassStatusPill(text: "文件 \(index + 1)/\(model.files.count)")
@@ -1709,9 +1713,9 @@ struct FolderComparisonView: View {
                                         Circle().fill(model.sheetDifferenceColor(file, name: name)).frame(width: 6, height: 6)
                                     }
                                 }
-                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
                                 .foregroundStyle(isSelected ? Color.accentColor : .primary.opacity(0.8))
-                                .padding(.horizontal, 10).frame(height: 24)
+                                .padding(.horizontal, 11).frame(height: 26)
                                 .background {
                                     if isSelected {
                                         Capsule()

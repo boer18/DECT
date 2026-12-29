@@ -107,7 +107,7 @@ final class ExpandedCellEditingSession {
         available.size.height -= headerHeight
         guard available.width > 0, available.height > 0 else { return }
         let cell = table.convert(table.frameOfCell(atColumn: table.editedColumn, row: table.editedRow), to: host)
-        let font = textView.font ?? NSFont.systemFont(ofSize: 12 * (table.editor?.zoom ?? 1))
+        let font = textView.font ?? NSFont.systemFont(ofSize: 13.5 * (table.editor?.zoom ?? 1))
         let longestLine = textView.string.components(separatedBy: .newlines).reduce(CGFloat(0)) {
             max($0, ($1 as NSString).size(withAttributes: [.font: font]).width)
         }
