@@ -224,7 +224,6 @@ private struct CloudAudioView: View {
     @State private var loadingDirectory = false
     @State private var directoryProblem: String?
     @State private var showsFailures = false
-    private let clock = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
 
     private var visible: [Item] {
         items.filter { (query.isEmpty || $0.entry.path.localizedStandardContains(query)) && (kind == nil || $0.kind == kind) }
@@ -284,7 +283,6 @@ private struct CloudAudioView: View {
             }.padding(20).frame(width: 480).interactiveDismissDisabled(loadingDirectory)
         }
         .onDisappear { player.stop(); player.cancelImport() }
-        .onReceive(clock) { _ in player.updatePlaybackPosition() }
     }
 
     private var audioList: some View {

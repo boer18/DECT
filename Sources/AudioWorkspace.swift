@@ -54,10 +54,17 @@ final class AudioWorkspaceModel: ObservableObject {
     @Published private(set) var isResolvingImport = false
 
     private var player: AVAudioPlayer?
+    private var playbackTimer: Timer?
     private var loadID = UUID()
     private var playbackID = UUID()
     private var importResolutionID = UUID()
     var previewLoader: (@Sendable (URL) async throws -> URL)?
+
+    deinit {
+        playbackTimer?.invalidate()
+    }
+
+    var unconfiguredRows: [ProjectAudioRow] { rows.filter { $0.status == .unconfigured && $0.clip != nil } }
 
     var canQueueImport: Bool { layout != nil && canQueueProjectImport }
     var canQueueProjectImport: Bool { !isLoading && !isWriting && !isResolvingImport && importTarget == nil }
@@ -249,12 +256,42 @@ final class AudioWorkspaceModel: ObservableObject {
         }
     }
 
+    func generateAllMissingConfigs(for project: ExportProject) {
+        let targets = unconfiguredRows
+        guard !isLoading, !isWriting, let layout, !targets.isEmpty else { return }
+        isWriting = true
+        failures = []
+        feedback = "正在批量生成 \(targets.count) 个 AudioConfig…"
+        Task {
+            let (succeeded, errors) = await Task.detached(priority: .userInitiated) { () -> (Int, [String]) in
+                var ok = 0
+                var errs: [String] = []
+                for row in targets {
+                    guard let clip = row.clip else { continue }
+                    do {
+                        try ProjectAudio.generateConfig(for: clip, in: layout)
+                        ok += 1
+                    } catch {
+                        errs.append("\(row.name)：\(error.localizedDescription)")
+                    }
+                }
+                return (ok, errs)
+            }.value
+            feedback = errors.isEmpty
+                ? "已批量生成 \(succeeded) 个 AudioConfig"
+                : "已生成 \(succeeded) 个 AudioConfig · \(errors.count) 项失败"
+            failures = errors
+            isWriting = false
+            load(project)
+        }
+    }
+
     func toggle(_ row: ProjectAudioRow) {
         guard let clip = row.playableClip else { return }
         if current?.id == row.id {
             if isPreparing { stop() }
             else if let player {
-                if isPlaying { player.pause(); position = player.currentTime; isPlaying = false }
+                if isPlaying { player.pause(); position = player.currentTime; isPlaying = false; stopPlaybackTimer() }
                 else { start(player) }
             }
             return
@@ -304,13 +341,31 @@ final class AudioWorkspaceModel: ObservableObject {
     private func start(_ player: AVAudioPlayer) {
         if position >= duration { seek(0) }
         isPlaying = player.play()
-        if !isPlaying {
+        if isPlaying {
+            startPlaybackTimer()
+        } else {
+            stopPlaybackTimer()
             feedback = "无法开始播放，请检查系统音频输出。"
             failures = []
         }
     }
 
+    private func startPlaybackTimer() {
+        stopPlaybackTimer()
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.updatePlaybackPosition() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        playbackTimer = timer
+    }
+
+    private func stopPlaybackTimer() {
+        playbackTimer?.invalidate()
+        playbackTimer = nil
+    }
+
     func stop() {
+        stopPlaybackTimer()
         playbackID = UUID()
         player?.stop()
         player = nil
@@ -327,9 +382,9 @@ final class AudioWorkspaceModel: ObservableObject {
     }
 
     func updatePlaybackPosition() {
-        guard isPlaying, let player else { return }
+        guard isPlaying, let player else { stopPlaybackTimer(); return }
         if player.isPlaying { position = player.currentTime }
-        else { position = duration; isPlaying = false }
+        else { position = duration; isPlaying = false; stopPlaybackTimer() }
     }
 }
 
@@ -342,7 +397,6 @@ struct AudioWorkspaceView: View {
     @State private var kind: AudioKind?
     @State private var selection = Set<URL>()
     @State private var showsFailures = false
-    private let playbackClock = Timer.publish(every: 0.2, on: .main, in: .common).autoconnect()
 
     private enum AudioFilter: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -391,7 +445,6 @@ struct AudioWorkspaceView: View {
             model.load(project, reset: true)
         }
         .onDisappear { model.stop(); model.cancelImport() }
-        .onReceive(playbackClock) { _ in model.updatePlaybackPosition() }
         .sheet(item: $model.importTarget, onDismiss: model.cancelImport) { target in
             AudioImportSheet(target: target, requests: $model.pendingImports, cancel: model.cancelImport, submit: { requests, skippedCount in
                 model.cancelImport()
@@ -424,6 +477,16 @@ struct AudioWorkspaceView: View {
             }.labelsHidden().frame(width: 100).disabled(model.layout == nil)
             Button { model.load(project) } label: { Label("刷新", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
                 .disabled(project == nil || model.isLoading || model.isWriting).help("刷新音频列表")
+            if let project, !model.unconfiguredRows.isEmpty {
+                Button {
+                    model.generateAllMissingConfigs(for: project)
+                } label: {
+                    Label("补全配置 (\(model.unconfiguredRows.count))", systemImage: "wand.and.stars")
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.isLoading || model.isWriting)
+                .help("为当前工程所有缺失 AudioConfig 的音频批量生成 .asset 与 .meta")
+            }
             Button {
                 if let project { model.queueImport(model.chooseFiles(), for: project) }
             } label: { Label("导入音频…", systemImage: "square.and.arrow.down") }

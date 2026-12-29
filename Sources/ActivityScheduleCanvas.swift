@@ -106,6 +106,7 @@ struct GanttTimelineCallbacks {
     let onJumpOutside: (UUID) -> Void
     let onSelect: (UUID, String) -> Void
     let onDeselect: () -> Void
+    let onSelectConcurrencyDay: (ScheduleDay) -> Void
     let onDragChange: (ScheduleItem, TimelineOccurrence, ScheduleDragMode, Int) -> Void
     let onDragEnd: () -> Void
     let onQuickDuration: (UUID, Int) -> Void
@@ -283,6 +284,7 @@ final class GanttTimelineContainerView: NSView {
         concurrencyView.dayWidth = payload.dayWidth
         concurrencyView.counts = payload.dailyCounts
         concurrencyView.onBlankClick = callbacks.onDeselect
+        concurrencyView.onSelectDay = callbacks.onSelectConcurrencyDay
 
         canvasView.payload = payload
         canvasView.callbacks = callbacks
@@ -660,11 +662,23 @@ private final class GanttConcurrencyNSView: NSView {
     var counts: [ScheduleDay: Int] = [:]
     var scrollOffsetX: CGFloat = 0
     var onBlankClick: (() -> Void)?
+    var onSelectDay: ((ScheduleDay) -> Void)?
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
 
     override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if dayWidth > 0, totalDays > 0 {
+            let dayIndex = Int(floor((pt.x + scrollOffsetX) / dayWidth))
+            if dayIndex >= 0 && dayIndex < totalDays {
+                let day = windowStart.addingDays(dayIndex)
+                if (counts[day] ?? 0) > 0 {
+                    onSelectDay?(day)
+                    return
+                }
+            }
+        }
         onBlankClick?()
     }
 
@@ -1335,4 +1349,481 @@ private final class GanttCanvasNSView: NSView {
 private final class GanttMenuClosureBox: NSObject {
     let run: () -> Void
     init(_ run: @escaping () -> Void) { self.run = run }
+}
+
+// MARK: - High-Resolution PNG & CSV Schedule Exporter
+
+enum ActivityScheduleExporter {
+    static func csvString(projection: TimelineProjection, itemsByID: [UUID: ScheduleItem]) -> String {
+        func quote(_ value: String) -> String {
+            "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
+        var rows: [[String]] = [["轨道", "分组", "配置表", "配置ID", "活动名称", "期号/说明", "开始日期", "结束日期", "天数", "延长期(天)", "常驻"]]
+        for lane in projection.lanes {
+            for occ in lane.occurrences {
+                let item = itemsByID[occ.itemID]
+                let isPermanent = item?.isPermanent ?? false
+                let periodLabel = occ.occurrenceIndex == 0 ? "第1期" : "第\(occ.occurrenceIndex + 1)期"
+                rows.append([
+                    lane.title,
+                    lane.group.title,
+                    item?.tableKind.displayName ?? "",
+                    item?.configID ?? "",
+                    item?.name ?? lane.title,
+                    periodLabel,
+                    occ.startDay.displayYMD,
+                    isPermanent ? "持续开启" : occ.endDay.displayYMD,
+                    isPermanent ? "∞" : String(occ.durationDays),
+                    String(item?.extendDays ?? 0),
+                    isPermanent ? "是" : "否"
+                ])
+            }
+        }
+        return "\u{feff}" + rows.map { $0.map(quote).joined(separator: ",") }.joined(separator: "\r\n")
+    }
+
+    static func renderPNG(
+        projection: TimelineProjection,
+        itemsByID: [UUID: ScheduleItem],
+        projectTitle: String = "",
+        dayWidth: CGFloat = 22,
+        showIssueNumber: Bool = false,
+        chunkedPoster: Bool = true
+    ) -> Data? {
+        let totalWindowDays = max(1, projection.windowStart.days(until: projection.windowEnd) + 1)
+
+        // Split long windows (>95 days) into ~90-day stacked blocks in poster mode
+        // so 6-month / 1-year exports stay crisp and readable in Preview & Feishu
+        // instead of becoming an unreadable 15:1 thin strip.
+        let segments: [(start: ScheduleDay, end: ScheduleDay)]
+        if chunkedPoster && totalWindowDays > 95 {
+            let chunkCount = Int(ceil(Double(totalWindowDays) / 92.0))
+            let chunkLen = Int(ceil(Double(totalWindowDays) / Double(chunkCount)))
+            var list: [(ScheduleDay, ScheduleDay)] = []
+            var cursor = projection.windowStart
+            while cursor <= projection.windowEnd {
+                let segEnd = min(projection.windowEnd, cursor.addingDays(chunkLen - 1))
+                list.append((cursor, segEnd))
+                cursor = segEnd.addingDays(1)
+            }
+            segments = list
+        } else {
+            segments = [(projection.windowStart, projection.windowEnd)]
+        }
+
+        let maxSegDays = segments.map { $0.start.days(until: $0.end) + 1 }.max() ?? totalWindowDays
+        let outerPad: CGFloat = 24
+        let bannerH: CGFloat = 58
+        let segGap: CGFloat = 26
+        let segTitleH: CGFloat = segments.count > 1 ? 30 : 0
+        let sidebarW: CGFloat = 236
+        let rulerH: CGFloat = 46
+        let holidayH: CGFloat = 40
+        let rowH: CGFloat = 44
+        let footerH: CGFloat = 34
+
+        let targetTimelineW: CGFloat = chunkedPoster ? 1620 : CGFloat(maxSegDays) * max(16, min(32, dayWidth))
+        let segDayW: CGFloat = chunkedPoster
+            ? max(16, min(28, floor(targetTimelineW / CGFloat(max(1, maxSegDays)))))
+            : max(16, min(32, dayWidth))
+        let boardW = ceil(sidebarW + CGFloat(maxSegDays) * segDayW)
+        let lanesCount = max(1, projection.lanes.count)
+        let singleBoardH = segTitleH + rulerH + holidayH + CGFloat(lanesCount) * rowH + footerH
+
+        let totalW = boardW + outerPad * 2
+        let totalH = outerPad * 2 + bannerH + CGFloat(segments.count) * singleBoardH + CGFloat(max(0, segments.count - 1)) * segGap
+
+        // Cap bitmap pixels safely under CoreGraphics limits while staying 2x Retina crisp
+        let scale: CGFloat = (totalW * 2 <= 12_000 && totalH * 2 <= 12_000) ? 2.0 : 1.0
+        let pixelW = max(1, Int(ceil(totalW * scale)))
+        let pixelH = max(1, Int(ceil(totalH * scale)))
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelW,
+            pixelsHigh: pixelH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = NSSize(width: totalW, height: totalH)
+
+        guard let rawContext = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        let cgCtx = rawContext.cgContext
+        // Flip CoreGraphics coordinate space AND wrap in a flipped NSGraphicsContext
+        // so both CG drawing AND NSString.draw render upright with crisp Retina text.
+        cgCtx.translateBy(x: 0, y: totalH)
+        cgCtx.scaleBy(x: 1, y: -1)
+        let flippedContext = NSGraphicsContext(cgContext: cgCtx, flipped: true)
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = flippedContext
+        defer { NSGraphicsContext.restoreGraphicsState() }
+
+        let bgCanvas = NSColor(calibratedRed: 0.965, green: 0.970, blue: 0.980, alpha: 1)
+        let cardBg = NSColor.white
+        let headerBg = NSColor(calibratedRed: 0.955, green: 0.962, blue: 0.975, alpha: 1)
+        let holidayBg = NSColor(calibratedRed: 1.0, green: 0.965, blue: 0.910, alpha: 1)
+        let borderColor = NSColor(calibratedWhite: 0.82, alpha: 1)
+        let gridLine = NSColor(calibratedWhite: 0.90, alpha: 1)
+        let mondayLine = NSColor(calibratedWhite: 0.82, alpha: 1)
+        let weekendFill = NSColor(calibratedRed: 0.95, green: 0.96, blue: 0.98, alpha: 0.70)
+        let holidayColFill = NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.12, alpha: 0.08)
+        let textPrimary = NSColor(calibratedWhite: 0.12, alpha: 1)
+        let textSecondary = NSColor(calibratedWhite: 0.44, alpha: 1)
+
+        bgCanvas.setFill()
+        cgCtx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+        let truncPara = NSMutableParagraphStyle()
+        truncPara.lineBreakMode = .byTruncatingTail
+        let centerPara = NSMutableParagraphStyle()
+        centerPara.alignment = .center
+        centerPara.lineBreakMode = .byTruncatingTail
+
+        // Top poster banner (completely separate from timeline headers!)
+        let titlePrefix = projectTitle.isEmpty ? "活动排期总览" : "\(projectTitle) · 活动排期总览"
+        let bannerTitleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 20, weight: .bold),
+            .foregroundColor: textPrimary
+        ]
+        let bannerSubAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+            .foregroundColor: textSecondary
+        ]
+        (titlePrefix as NSString).draw(at: NSPoint(x: outerPad, y: outerPad + 2), withAttributes: bannerTitleAttrs)
+        let subtitle = "\(projection.windowStart.displayYMD) ~ \(projection.windowEnd.displayYMD)（共 \(totalWindowDays) 天 · \(projection.lanes.count) 条轨道 · 大活动日并发峰值 \(projection.maxDailyConcurrency)）"
+        (subtitle as NSString).draw(at: NSPoint(x: outerPad, y: outerPad + 30), withAttributes: bannerSubAttrs)
+
+        // Right-aligned color legend
+        let legendItems: [(String, NSColor)] = [
+            ("卡牌赛季", scheduleLaneAccentNSColor(for: .cardSeason, title: "")),
+            ("BattlePass", scheduleLaneAccentNSColor(for: .battlePass, title: "")),
+            ("周期活动", scheduleLaneAccentNSColor(for: .recurring, title: "")),
+            ("季节活动", scheduleLaneAccentNSColor(for: .seasonal, title: "")),
+            ("新框架活动", scheduleLaneAccentNSColor(for: .newActivity, title: "")),
+            ("美国节日", NSColor(calibratedRed: 0.85, green: 0.45, blue: 0.05, alpha: 1))
+        ]
+        let legendAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: textSecondary
+        ]
+        var legendX = totalW - outerPad
+        for (name, color) in legendItems.reversed() {
+            let textW = (name as NSString).size(withAttributes: legendAttrs).width
+            legendX -= textW
+            (name as NSString).draw(at: NSPoint(x: legendX, y: outerPad + 18), withAttributes: legendAttrs)
+            legendX -= 16
+            color.setFill()
+            NSBezierPath(roundedRect: CGRect(x: legendX, y: outerPad + 20, width: 11, height: 11), xRadius: 3, yRadius: 3).fill()
+            legendX -= 14
+        }
+
+        let monthAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .bold),
+            .foregroundColor: textPrimary
+        ]
+        let dayAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
+            .foregroundColor: textSecondary
+        ]
+        let laneTitleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+            .foregroundColor: textPrimary,
+            .paragraphStyle: truncPara
+        ]
+        let laneSubAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .regular),
+            .foregroundColor: textSecondary,
+            .paragraphStyle: truncPara
+        ]
+        let barLabelAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: truncPara
+        ]
+        let barCompactAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: centerPara
+        ]
+        let barDateAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.90)
+        ]
+
+        let today = ScheduleDay.today
+        let majorHolidayDays = Set(projection.holidays.filter(\.isMajor).map(\.day))
+
+        for (segIdx, seg) in segments.enumerated() {
+            let segDays = seg.start.days(until: seg.end) + 1
+            let segTimelineW = CGFloat(segDays) * segDayW
+            let segBoardW = sidebarW + segTimelineW
+            let originX = outerPad
+            let originY = outerPad + bannerH + CGFloat(segIdx) * (singleBoardH + segGap)
+
+            // Segment header label when chunked
+            if segments.count > 1 {
+                let segLabel = "第 \(segIdx + 1)/\(segments.count) 段 · \(seg.start.displayYMD) ~ \(seg.end.displayYMD)（\(segDays) 天）"
+                (segLabel as NSString).draw(
+                    at: NSPoint(x: originX + 2, y: originY + 6),
+                    withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .bold), .foregroundColor: textPrimary]
+                )
+            }
+
+            let cardTop = originY + segTitleH
+            let cardH = singleBoardH - segTitleH
+            let cardRect = CGRect(x: originX, y: cardTop, width: segBoardW, height: cardH)
+
+            // Rounded card container
+            cgCtx.saveGState()
+            let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: 8, yRadius: 8)
+            cardBg.setFill()
+            cardPath.fill()
+            cardPath.addClip()
+
+            let bodyTop = cardTop + rulerH + holidayH
+            let bodyH = CGFloat(lanesCount) * rowH
+            let footTop = bodyTop + bodyH
+
+            // 1. Ruler band
+            headerBg.setFill()
+            cgCtx.fill(CGRect(x: originX, y: cardTop, width: segBoardW, height: rulerH))
+            ("活动 / 赛季轨道" as NSString).draw(
+                at: NSPoint(x: originX + 12, y: cardTop + 8),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .bold), .foregroundColor: textPrimary]
+            )
+            ("共 \(projection.lanes.count) 行" as NSString).draw(
+                at: NSPoint(x: originX + 12, y: cardTop + 26),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .regular), .foregroundColor: textSecondary]
+            )
+
+            // Vertical day grid + month/date ruler
+            var lastMonthLabelMaxX: CGFloat = -1000
+            for i in 0..<segDays {
+                let day = seg.start.addingDays(i)
+                let x = originX + sidebarW + CGFloat(i) * segDayW
+                if day.isWeekend {
+                    weekendFill.setFill()
+                    cgCtx.fill(CGRect(x: x, y: bodyTop, width: segDayW, height: bodyH))
+                }
+                if majorHolidayDays.contains(day) {
+                    holidayColFill.setFill()
+                    cgCtx.fill(CGRect(x: x, y: bodyTop, width: segDayW, height: bodyH))
+                }
+                let isMonthBoundary = (day.day == 1)
+                let shouldShowStartMonth = (i == 0 && seg.start.addingDays(4).month == day.month)
+                if isMonthBoundary || shouldShowStartMonth {
+                    let monthStr = "\(day.year)年\(day.month)月"
+                    let labelW = (monthStr as NSString).size(withAttributes: monthAttrs).width
+                    if x + 4 >= lastMonthLabelMaxX + 8 {
+                        (monthStr as NSString).draw(at: NSPoint(x: x + 4, y: cardTop + 5), withAttributes: monthAttrs)
+                        lastMonthLabelMaxX = x + 4 + labelW
+                    }
+                    mondayLine.setFill()
+                    cgCtx.fill(CGRect(x: x, y: cardTop, width: 1, height: rulerH))
+                }
+                if day.isoWeekday == 1 {
+                    mondayLine.setFill()
+                    cgCtx.fill(CGRect(x: x, y: bodyTop, width: 1, height: bodyH))
+                    ("\(day.month)/\(day.day)" as NSString).draw(at: NSPoint(x: x + 3, y: cardTop + 26), withAttributes: dayAttrs)
+                } else if segDayW >= 22 && i % 2 == 0 {
+                    gridLine.setFill()
+                    cgCtx.fill(CGRect(x: x, y: bodyTop, width: 0.5, height: bodyH))
+                }
+                if day == today {
+                    NSColor.systemRed.withAlphaComponent(0.65).setFill()
+                    cgCtx.fill(CGRect(x: x + segDayW * 0.5 - 1, y: cardTop + rulerH, width: 2, height: holidayH + bodyH))
+                }
+            }
+
+            // 2. US Holiday band (2-row anti-overlap layout)
+            holidayBg.setFill()
+            cgCtx.fill(CGRect(x: originX, y: cardTop + rulerH, width: segBoardW, height: holidayH))
+            ("🇺🇸 美国节假日" as NSString).draw(
+                at: NSPoint(x: originX + 12, y: cardTop + rulerH + 12),
+                withAttributes: [
+                    .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                    .foregroundColor: NSColor(calibratedRed: 0.72, green: 0.40, blue: 0.04, alpha: 1)
+                ]
+            )
+            let segHolidays = projection.holidays
+                .filter { $0.day >= seg.start && $0.day <= seg.end }
+                .sorted { $0.day == $1.day ? ($0.isMajor && !$1.isMajor) : $0.day < $1.day }
+            var rowEndX: [CGFloat] = [-1000, -1000]
+            let holMajorAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 10.5, weight: .bold),
+                .foregroundColor: NSColor(calibratedRed: 0.72, green: 0.34, blue: 0.02, alpha: 1),
+                .paragraphStyle: centerPara
+            ]
+            let holMinorAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+                .foregroundColor: NSColor(calibratedWhite: 0.38, alpha: 1),
+                .paragraphStyle: centerPara
+            ]
+            for h in segHolidays {
+                let offset = seg.start.days(until: h.day)
+                let centerX = originX + sidebarW + (CGFloat(offset) + 0.5) * segDayW
+                let label = h.isMajor ? "★ \(h.shortNameZH)" : h.shortNameZH
+                let attrs = h.isMajor ? holMajorAttrs : holMinorAttrs
+                let pillW = ceil((label as NSString).size(withAttributes: attrs).width + 12)
+                let minX = originX + sidebarW + 2
+                let maxX = originX + segBoardW - pillW - 2
+                let idealX = min(max(minX, centerX - pillW / 2), max(minX, maxX))
+                let chosenRow: Int
+                if idealX >= rowEndX[0] + 4 { chosenRow = 0 }
+                else if idealX >= rowEndX[1] + 4 { chosenRow = 1 }
+                else { chosenRow = rowEndX[0] <= rowEndX[1] ? 0 : 1 }
+                let px = max(idealX, rowEndX[chosenRow] + 4)
+                guard px + pillW <= originX + segBoardW - 1 else { continue }
+                rowEndX[chosenRow] = px + pillW
+                let py = cardTop + rulerH + (chosenRow == 0 ? 3 : 21)
+                let pillRect = CGRect(x: px, y: py, width: pillW, height: 16)
+                (h.isMajor ? NSColor.systemOrange.withAlphaComponent(0.22) : NSColor.secondaryLabelColor.withAlphaComponent(0.10)).setFill()
+                let pPath = NSBezierPath(roundedRect: pillRect, xRadius: 4, yRadius: 4)
+                pPath.fill()
+                (h.isMajor ? NSColor.systemOrange.withAlphaComponent(0.55) : NSColor.secondaryLabelColor.withAlphaComponent(0.28)).setStroke()
+                pPath.lineWidth = 0.8
+                pPath.stroke()
+                (label as NSString).draw(in: CGRect(x: pillRect.minX + 4, y: pillRect.minY + 1.5, width: pillRect.width - 8, height: 14), withAttributes: attrs)
+            }
+
+            // 3. Swimlanes & Bars
+            for (idx, lane) in projection.lanes.enumerated() {
+                let y = bodyTop + CGFloat(idx) * rowH
+                if idx % 2 == 1 {
+                    NSColor(calibratedWhite: 0.985, alpha: 1).setFill()
+                    cgCtx.fill(CGRect(x: originX, y: y, width: sidebarW, height: rowH))
+                }
+                gridLine.setFill()
+                cgCtx.fill(CGRect(x: originX, y: y + rowH - 1, width: segBoardW, height: 1))
+
+                // Accent dot + lane title & subtitle
+                let dotColor = scheduleLaneAccentNSColor(for: lane.group, title: lane.title)
+                dotColor.setFill()
+                NSBezierPath(ovalIn: CGRect(x: originX + 10, y: y + 10, width: 8, height: 8)).fill()
+                (lane.title as NSString).draw(
+                    in: CGRect(x: originX + 24, y: y + 6, width: sidebarW - 32, height: 17),
+                    withAttributes: laneTitleAttrs
+                )
+                (lane.subtitle as NSString).draw(
+                    in: CGRect(x: originX + 24, y: y + 24, width: sidebarW - 32, height: 15),
+                    withAttributes: laneSubAttrs
+                )
+
+                for occ in lane.occurrences {
+                    let item = itemsByID[occ.itemID]
+                    let visStart = max(seg.start, occ.startDay)
+                    let visEnd = min(seg.end, occ.endDay)
+                    guard visStart <= visEnd else { continue }
+                    let x = originX + sidebarW + CGFloat(seg.start.days(until: visStart)) * segDayW + 1.5
+                    let w = max(8, CGFloat(visStart.days(until: visEnd) + 1) * segDayW - 3)
+                    let rect = CGRect(x: x, y: y + 7, width: w, height: rowH - 15)
+                    let color = scheduleLaneAccentNSColor(for: lane.group, title: lane.title, type: item?.activityType ?? "")
+                    color.setFill()
+                    NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+
+                    let baseName = item?.name ?? lane.title
+                    let fullLabel = showIssueNumber && item != nil ? "\(baseName) #\(item!.configID)" : baseName
+                    let dateRange = item?.isPermanent == true ? "∞ 常驻" : "\(occ.startDay.displayMD)~\(occ.endDay.displayMD)"
+
+                    cgCtx.saveGState()
+                    cgCtx.clip(to: rect.insetBy(dx: 1.5, dy: 0))
+                    if rect.width < 26 {
+                        let single = String(baseName.prefix(1))
+                        let tinyAttrs: [NSAttributedString.Key: Any] = [
+                            .font: NSFont.systemFont(ofSize: 9.5, weight: .bold),
+                            .foregroundColor: NSColor.white,
+                            .paragraphStyle: centerPara
+                        ]
+                        (single as NSString).draw(
+                            in: CGRect(x: rect.minX + 1, y: rect.midY - 6, width: rect.width - 2, height: 14),
+                            withAttributes: tinyAttrs
+                        )
+                    } else if rect.width < 46 {
+                        let compact = String(baseName.prefix(2))
+                        (compact as NSString).draw(
+                            in: CGRect(x: rect.minX + 1, y: rect.midY - 7, width: rect.width - 2, height: 15),
+                            withAttributes: barCompactAttrs
+                        )
+                    } else if rect.width < 72 {
+                        let mediumAttrs: [NSAttributedString.Key: Any] = [
+                            .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+                            .foregroundColor: NSColor.white,
+                            .paragraphStyle: centerPara
+                        ]
+                        (fullLabel as NSString).draw(
+                            in: CGRect(x: rect.minX + 2, y: rect.midY - 6.5, width: rect.width - 4, height: 14),
+                            withAttributes: mediumAttrs
+                        )
+                    } else {
+                        let titleSize = (fullLabel as NSString).size(withAttributes: barLabelAttrs)
+                        let drawW = min(rect.width - 12, titleSize.width + 2)
+                        (fullLabel as NSString).draw(
+                            in: CGRect(x: rect.minX + 7, y: rect.midY - 7.5, width: drawW, height: 16),
+                            withAttributes: barLabelAttrs
+                        )
+                        let dateX = rect.minX + 7 + drawW + 8
+                        let dateW = (dateRange as NSString).size(withAttributes: barDateAttrs).width
+                        if dateX + dateW <= rect.maxX - 6 {
+                            (dateRange as NSString).draw(
+                                at: NSPoint(x: dateX, y: rect.midY - 6.5),
+                                withAttributes: barDateAttrs
+                            )
+                        }
+                    }
+                    cgCtx.restoreGState()
+                }
+            }
+
+            // 4. Bottom concurrency footer
+            headerBg.setFill()
+            cgCtx.fill(CGRect(x: originX, y: footTop, width: segBoardW, height: footerH))
+            let segPeak = (0..<segDays).compactMap { projection.dailyBigActivityCounts[seg.start.addingDays($0)] }.max() ?? 0
+            ("大活动日并发 · 本段峰值 \(segPeak)" as NSString).draw(
+                at: NSPoint(x: originX + 12, y: footTop + 9),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .semibold), .foregroundColor: segPeak >= 3 ? NSColor.systemRed : textPrimary]
+            )
+            for i in 0..<segDays {
+                let day = seg.start.addingDays(i)
+                let c = projection.dailyBigActivityCounts[day] ?? 0
+                guard c > 0 else { continue }
+                let x = originX + sidebarW + CGFloat(i) * segDayW
+                let fill: NSColor = c >= 3
+                    ? NSColor.systemRed.withAlphaComponent(0.84)
+                    : (c == 2 ? NSColor.systemOrange.withAlphaComponent(0.55) : NSColor.systemGreen.withAlphaComponent(0.36))
+                fill.setFill()
+                NSBezierPath(roundedRect: CGRect(x: x + 1, y: footTop + 5, width: max(3, segDayW - 2), height: footerH - 10), xRadius: 4, yRadius: 4).fill()
+                if segDayW >= 15 {
+                    ("\(c)" as NSString).draw(
+                        in: CGRect(x: x, y: footTop + 9.5, width: segDayW, height: 15),
+                        withAttributes: [
+                            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: c >= 3 ? .bold : .semibold),
+                            .foregroundColor: c >= 3 ? NSColor.white : textPrimary,
+                            .paragraphStyle: centerPara
+                        ]
+                    )
+                }
+            }
+
+            // Crisp section borders
+            borderColor.setFill()
+            cgCtx.fill(CGRect(x: originX, y: cardTop + rulerH, width: segBoardW, height: 1))
+            cgCtx.fill(CGRect(x: originX, y: bodyTop, width: segBoardW, height: 1))
+            cgCtx.fill(CGRect(x: originX, y: footTop, width: segBoardW, height: 1))
+            cgCtx.fill(CGRect(x: originX + sidebarW - 1, y: cardTop, width: 1, height: cardH))
+            cgCtx.restoreGState()
+
+            // Outer card stroke
+            borderColor.setStroke()
+            cardPath.lineWidth = 1
+            cardPath.stroke()
+        }
+
+        return rep.representation(using: .png, properties: [:])
+    }
 }

@@ -1,6 +1,9 @@
 import AVFoundation
 import Darwin
 import Foundation
+#if canImport(CVorbisPreview)
+import CVorbisPreview
+#endif
 
 struct ProjectAudioLayout: Sendable {
     let unityRoot: URL
@@ -119,9 +122,10 @@ enum ProjectAudio {
     private static let manager = FileManager.default
     private static let sourcePath = "Assets/ArtRes/Audio"
     private static let frameworkPath = "Assets/Scripts/CFrameWork/"
-    private static let guidPattern = #"(?m)^guid:[ \t]*([a-fA-F0-9]{32})[ \t]*\r?$"#
-    private static let clipPattern = #"(?m)^  clip: \{fileID: 8300000, guid: ([a-fA-F0-9]{32}), type: 3\}"#
-    private static let scriptPattern = #"(?m)^  m_Script: \{fileID: 11500000, guid: ([a-fA-F0-9]{32}), type: 3\}"#
+    private static let guidRegex = try! NSRegularExpression(pattern: #"(?m)^guid:[ \t]*([a-fA-F0-9]{32})[ \t]*\r?$"#)
+    private static let clipRegex = try! NSRegularExpression(pattern: #"(?m)^  clip: \{fileID: 8300000, guid: ([a-fA-F0-9]{32}), type: 3\}"#)
+    private static let scriptRegex = try! NSRegularExpression(pattern: #"(?m)^  m_Script: \{fileID: 11500000, guid: ([a-fA-F0-9]{32}), type: 3\}"#)
+    private static let soundConfigPathRegex = try! NSRegularExpression(pattern: #"\bSoundConfigPath\s*=\s*"([^"]+)""#)
 
     static func resolve(_ project: ExportProject) throws -> ProjectAudioLayout {
         let repository = project.rootURL.resolvingSymlinksInPath().standardizedFileURL
@@ -162,7 +166,7 @@ enum ProjectAudio {
         let paths = root.appendingPathComponent(frameworkPath + "Runtime/Tools_Z/AppPathDefine.cs")
         let script = root.appendingPathComponent(frameworkPath + "Runtime/Tools_UnityComp/SoundManager/AudioConfig.cs")
         guard let definition = read(paths),
-              let configPath = capture(#"\bSoundConfigPath\s*=\s*"([^"]+)""#, in: definition),
+              let configPath = capture(soundConfigPathRegex, in: definition),
               configPath.hasPrefix("Assets/"),
               let code = read(script), code.contains("class AudioConfig : ScriptableObject"), code.contains("public AudioClip clip;"),
               let scriptGUID = guid(for: script),
@@ -190,9 +194,9 @@ enum ProjectAudio {
         var audioConfigs: [URL] = []
         for config in configs {
             guard let contents = read(config),
-                  capture(scriptPattern, in: contents)?.lowercased() == layout.scriptGUID else { continue }
+                  capture(scriptRegex, in: contents)?.lowercased() == layout.scriptGUID else { continue }
             audioConfigs.append(config)
-            if let clipGUID = capture(clipPattern, in: contents)?.lowercased() {
+            if let clipGUID = capture(clipRegex, in: contents)?.lowercased() {
                 links[clipGUID, default: []].append(config)
             }
         }
@@ -438,13 +442,13 @@ enum ProjectAudio {
 
     private static func ordered(_ a: String, _ b: String) -> Bool { a.localizedStandardCompare(b) == .orderedAscending }
     private static func meta(_ url: URL) -> URL { url.appendingPathExtension("meta") }
-    private static func guid(for url: URL) -> String? { read(meta(url)).flatMap { capture(guidPattern, in: $0)?.lowercased() } }
+    private static func guid(for url: URL) -> String? { read(meta(url)).flatMap { capture(guidRegex, in: $0)?.lowercased() } }
     private static func read(_ url: URL) -> String? { try? String(contentsOf: url, encoding: .utf8) }
     private static func newGUID() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
 
-    private static func capture(_ pattern: String, in text: String) -> String? {
+    private static func capture(_ regex: NSRegularExpression, in text: String) -> String? {
         let range = NSRange(text.startIndex..., in: text)
-        guard let result = (try? NSRegularExpression(pattern: pattern))?.firstMatch(in: text, range: range),
+        guard let result = regex.firstMatch(in: text, range: range),
               let capture = Range(result.range(at: 1), in: text) else { return nil }
         return String(text[capture])
     }
@@ -544,12 +548,17 @@ enum AudioPreviewFile {
         guard url.pathExtension.lowercased() == "ogg" else { return nil }
         var rate: Int32 = 0, channels: Int32 = 0, frames: Int32 = 0
         let buffer = url.path.withCString { dect_vorbis_decode($0, &rate, &channels, &frames) }
-        guard let buffer, rate > 0, rate <= 384_000 else {
+        guard let buffer, rate > 0, rate <= 384_000, channels > 0, channels <= 8, frames > 0 else {
             free(buffer)
             throw unreadable
         }
         defer { free(buffer) }
-        let sampleBytes = UInt32(frames * channels * 2)
+        let sampleBytes64 = Int64(frames) * Int64(channels) * 2
+        let byteRate64 = Int64(rate) * Int64(channels) * 2
+        guard sampleBytes64 > 0, sampleBytes64 <= Int64(UInt32.max - 36), byteRate64 <= Int64(UInt32.max) else {
+            throw unreadable
+        }
+        let sampleBytes = UInt32(sampleBytes64)
         var data = Data(capacity: 44 + Int(sampleBytes))
         func append<T: FixedWidthInteger>(_ value: T) {
             var littleEndian = value.littleEndian
@@ -558,7 +567,7 @@ enum AudioPreviewFile {
         data.append(contentsOf: "RIFF".utf8); append(UInt32(36) + sampleBytes)
         data.append(contentsOf: "WAVEfmt ".utf8); append(UInt32(16))
         append(UInt16(1)); append(UInt16(channels)); append(UInt32(rate))
-        append(UInt32(rate * channels * 2)); append(UInt16(channels * 2)); append(UInt16(16))
+        append(UInt32(byteRate64)); append(UInt16(channels * 2)); append(UInt16(16))
         data.append(contentsOf: "data".utf8); append(sampleBytes)
         data.append(UnsafeRawPointer(buffer).assumingMemoryBound(to: UInt8.self), count: Int(sampleBytes))
         return data

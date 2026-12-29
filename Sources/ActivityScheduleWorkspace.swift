@@ -76,6 +76,9 @@ final class ActivityScheduleViewModel: ObservableObject {
     @Published var draggingLaneKey: String?
     @Published var showsAddSheet: Bool = false
     @Published var showsShieldPopover: Bool = false
+    @Published var showsConflictOverview: Bool = false
+    @Published var inspectedConcurrencyDay: ScheduleDay?
+    @Published var externalChangeDetected: Bool = false
     @Published var addPresetKind: ActivityScheduleTableKind = .oldActivity
     @Published var addPresetStartDay: ScheduleDay = ScheduleDay.today
     @Published private(set) var isLoading: Bool = false
@@ -87,7 +90,23 @@ final class ActivityScheduleViewModel: ObservableObject {
     private var undoStack: [[ScheduleItem]] = []
     private var redoStack: [[ScheduleItem]] = []
     private var loadToken = UUID()
+    private var observedFileStamps: [URL: String] = [:]
+    private var activeObserver: NSObjectProtocol?
     private(set) var loadedProjectID: String?
+
+    init() {
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.checkExternalFileChanges() }
+        }
+    }
+
+    deinit {
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+    }
 
     var windowEnd: ScheduleDay { windowStart.addingDays(max(30, windowDays) - 1) }
 
@@ -342,6 +361,8 @@ final class ActivityScheduleViewModel: ObservableObject {
                     }
                     focusReasonableWindow(for: loaded.items)
                 }
+                recordObservedFileStamps(for: loaded)
+                externalChangeDetected = false
             case .failure(let error):
                 batchUpdate {
                     document = nil
@@ -909,8 +930,105 @@ final class ActivityScheduleViewModel: ObservableObject {
                     redoStack = []
                     statusMessage = message
                 }
+                recordObservedFileStamps(for: loaded)
+                externalChangeDetected = false
             }
             afterSave?()
+        }
+    }
+
+    // MARK: - External Change Detection, Conflict Inspection & Export
+
+    private static func fileStamp(for url: URL) -> String {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return "missing" }
+        return "\(attrs[.modificationDate] ?? "")/\(attrs[.size] ?? "")/\(attrs[.systemFileNumber] ?? "")"
+    }
+
+    private func recordObservedFileStamps(for loaded: LoadedScheduleDocument) {
+        var stamps: [URL: String] = [:]
+        for table in loaded.tables.values {
+            stamps[table.file.fileURL] = Self.fileStamp(for: table.file.fileURL)
+        }
+        observedFileStamps = stamps
+    }
+
+    func checkExternalFileChanges() {
+        guard !isLoading, !isWriting, let doc = document, !observedFileStamps.isEmpty else { return }
+        let changed = doc.tables.values.contains { table in
+            let url = table.file.fileURL
+            return observedFileStamps[url] != Self.fileStamp(for: url)
+        }
+        guard changed else { return }
+        if hasPendingChanges {
+            externalChangeDetected = true
+        } else {
+            externalChangeDetected = false
+            reloadCurrentVariant()
+            statusMessage = "检测到外部修改了排期表，已自动刷新。"
+        }
+    }
+
+    func activeOccurrences(on day: ScheduleDay) -> [(lane: TimelineSwimlane, occurrence: TimelineOccurrence, item: ScheduleItem)] {
+        var result: [(lane: TimelineSwimlane, occurrence: TimelineOccurrence, item: ScheduleItem)] = []
+        for lane in projection.lanes {
+            for occ in lane.occurrences where occ.startDay <= day && day <= occ.endDay {
+                if let item = itemByID[occ.itemID] {
+                    result.append((lane: lane, occurrence: occ, item: item))
+                }
+            }
+        }
+        return result.sorted { lhs, rhs in
+            let lhsBig = lhs.lane.group == .seasonal || lhs.lane.group == .recurring || lhs.lane.group == .newActivity
+            let rhsBig = rhs.lane.group == .seasonal || rhs.lane.group == .recurring || rhs.lane.group == .newActivity
+            if lhsBig != rhsBig { return lhsBig }
+            return lhs.lane.title.localizedStandardCompare(rhs.lane.title) == .orderedAscending
+        }
+    }
+
+    var conflictDaysList: [(day: ScheduleDay, count: Int)] {
+        projection.dailyBigActivityCounts
+            .filter { $0.value >= 3 }
+            .sorted { $0.key < $1.key }
+            .map { ($0.key, $0.value) }
+    }
+
+    func exportCSV() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "活动排期_\(windowStart.displayYMD)_\(windowEnd.displayYMD).csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let csv = ActivityScheduleExporter.csvString(projection: projection, itemsByID: itemByID)
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+            statusMessage = "已导出排期 CSV：\(url.lastPathComponent)"
+        } catch {
+            loadError = "导出 CSV 失败：\(error.localizedDescription)"
+        }
+    }
+
+    func exportPNG(chunkedPoster: Bool = true) {
+        let panel = NSSavePanel()
+        let suffix = chunkedPoster ? "海报" : "全景"
+        panel.nameFieldStringValue = "活动排期\(suffix)_\(windowStart.displayYMD)_\(windowEnd.displayYMD).png"
+        panel.allowedContentTypes = [.png]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let projectName = layout?.projectRootURL.lastPathComponent ?? ""
+        guard let png = ActivityScheduleExporter.renderPNG(
+            projection: projection,
+            itemsByID: itemByID,
+            projectTitle: projectName,
+            dayWidth: dayWidth,
+            showIssueNumber: showIssueNumber,
+            chunkedPoster: chunkedPoster
+        ) else {
+            loadError = "生成排期 PNG 图片失败。"
+            return
+        }
+        do {
+            try png.write(to: url, options: .atomic)
+            statusMessage = "已导出高清排期图：\(url.lastPathComponent)"
+        } catch {
+            loadError = "导出 PNG 失败：\(error.localizedDescription)"
         }
     }
 }
@@ -1048,6 +1166,25 @@ struct ActivityScheduleWorkspaceView: View {
             if let err = model.loadError {
                 banner(text: err, color: .red, icon: "exclamationmark.triangle.fill") { model.loadError = nil }
             }
+            if model.externalChangeDetected {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill").foregroundStyle(.orange)
+                    Text("检测到外部（Excel / Git）已修改排期表，当前保留了你的未保存草稿。")
+                        .font(.system(size: 12.5))
+                    Spacer()
+                    Button("放弃草稿并重新加载") {
+                        model.externalChangeDetected = false
+                        model.reloadCurrentVariant()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    Button("稍后处理") { model.externalChangeDetected = false }
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .background(Color.orange.opacity(0.12))
+            }
 
             if model.isLoading {
                 ProgressView("正在读取活动排期配置表…")
@@ -1083,8 +1220,19 @@ struct ActivityScheduleWorkspaceView: View {
         .task(id: project?.id) {
             model.load(project: project)
         }
+        .onAppear {
+            model.checkExternalFileChanges()
+        }
         .sheet(isPresented: $model.showsAddSheet) {
             AddScheduleItemSheet(model: model)
+        }
+        .sheet(item: Binding(
+            get: { model.inspectedConcurrencyDay.map { InspectedDayBox(day: $0) } },
+            set: { model.inspectedConcurrencyDay = $0?.day }
+        )) { box in
+            ConcurrencyDayDetailSheet(day: box.day, model: model) {
+                model.inspectedConcurrencyDay = nil
+            }
         }
         .background {
             if model.selectedItemID != nil {
@@ -1160,6 +1308,17 @@ struct ActivityScheduleWorkspaceView: View {
                 } label: {
                     Label("新增排期", systemImage: "plus")
                 }
+
+                Menu {
+                    Button { model.exportPNG(chunkedPoster: true) } label: { Label("导出排期海报图 (PNG，自动分段)…", systemImage: "photo.on.rectangle") }
+                    Button { model.exportPNG(chunkedPoster: false) } label: { Label("导出单行全景长图 (PNG)…", systemImage: "photo") }
+                    Divider()
+                    Button { model.exportCSV() } label: { Label("导出排期明细表 (CSV)…", systemImage: "tablecells") }
+                } label: {
+                    Label("导出", systemImage: "square.and.arrow.up")
+                }
+                .disabled(model.projection.lanes.isEmpty)
+                .help("导出适合飞书评审的自动分段高清排期海报、单行全景长图或 CSV 明细")
 
                 if model.hasPendingChanges {
                     Button("放弃") { model.discardChanges() }
@@ -1347,21 +1506,52 @@ struct ActivityScheduleWorkspaceView: View {
 
                 Divider()
 
-                // Bottom-left concurrency summary label
-                HStack(spacing: 6) {
-                    Image(systemName: proj.conflictDaysCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.shield.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(proj.conflictDaysCount > 0 ? .red : .green)
-                    Text("大活动日并发")
-                        .font(.system(size: 12, weight: .semibold))
-                    Spacer()
-                    Text("峰值 \(proj.maxDailyConcurrency)")
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundStyle(proj.maxDailyConcurrency >= 3 ? Color.red : Color.secondary)
+                // Bottom-left concurrency summary label (clickable to inspect all conflict days)
+                Button {
+                    model.showsConflictOverview.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: proj.conflictDaysCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.shield.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(proj.conflictDaysCount > 0 ? .red : .green)
+                        Text("大活动日并发")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        Text(proj.conflictDaysCount > 0 ? "拥挤 \(proj.conflictDaysCount)天 · 峰\(proj.maxDailyConcurrency)" : "峰值 \(proj.maxDailyConcurrency)")
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(proj.maxDailyConcurrency >= 3 ? Color.red : Color.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(width: sidebarWidth, height: footerHeight)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .frame(width: sidebarWidth, height: footerHeight)
+                .buttonStyle(.plain)
                 .background(Color(nsColor: .controlBackgroundColor))
+                .help("点击查看所有大活动并发 ≥3 的拥挤日期；也可直接点击右侧底部任意日期格")
+                .popover(isPresented: $model.showsConflictOverview, arrowEdge: .top) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("大活动高并发日期（≥3 并发）").font(.headline)
+                        let conflicts = model.conflictDaysList
+                        if conflicts.isEmpty {
+                            Label("当前窗口内没有 ≥3 个大活动同日并发", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green).padding(.vertical, 8)
+                        } else {
+                            List(conflicts, id: \.day) { item in
+                                Button {
+                                    model.showsConflictOverview = false
+                                    model.jumpToDay(item.day)
+                                    model.inspectedConcurrencyDay = item.day
+                                } label: {
+                                    HStack {
+                                        Text("\(item.day.displayYMD)（周\(item.day.weekdayShortZH)）").font(.system(size: 12.5, design: .monospaced))
+                                        Spacer()
+                                        Text("\(item.count) 个大活动").font(.caption.weight(.semibold)).foregroundStyle(.red)
+                                    }
+                                }.buttonStyle(.plain)
+                            }.frame(width: 270, height: 240)
+                        }
+                    }.padding(14)
+                }
             }
             .frame(width: sidebarWidth)
 
@@ -1376,6 +1566,7 @@ struct ActivityScheduleWorkspaceView: View {
                         model.selectOccurrence(itemID: itemID, occurrenceID: occID, openInspector: true)
                     },
                     onDeselect: { model.clearSelection() },
+                    onSelectConcurrencyDay: { day in model.inspectedConcurrencyDay = day },
                     onDragChange: { item, occ, mode, delta in
                         model.selectedItemID = item.id
                         model.selectedOccurrenceID = occ.id
@@ -2498,5 +2689,68 @@ private struct AddScheduleItemSheet: View {
         )
         model.addItem(item)
         dismiss()
+    }
+}
+
+private struct InspectedDayBox: Identifiable {
+    let day: ScheduleDay
+    var id: Int { day.daysSinceEpoch }
+}
+
+private struct ConcurrencyDayDetailSheet: View {
+    let day: ScheduleDay
+    @ObservedObject var model: ActivityScheduleViewModel
+    let close: () -> Void
+
+    var body: some View {
+        let active = model.activeOccurrences(on: day)
+        let bigCount = model.projection.dailyBigActivityCounts[day] ?? 0
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(day.displayYMD)（周\(day.weekdayShortZH)）活动并发详情").font(.title3.bold())
+                    Text("当日大活动并发 \(bigCount) 个 · 全部活跃轨道 \(active.count) 条")
+                        .font(.caption)
+                        .foregroundStyle(bigCount >= 3 ? Color.red : Color.secondary)
+                }
+                Spacer()
+                Button("关闭", action: close).keyboardShortcut(.cancelAction)
+            }
+            Divider()
+            if active.isEmpty {
+                ContentUnavailableView("当日暂无活动", systemImage: "calendar")
+            } else {
+                List(active, id: \.occurrence.id) { entry in
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(Color(nsColor: scheduleLaneAccentNSColor(for: entry.lane.group, title: entry.lane.title, type: entry.item.activityType)))
+                            .frame(width: 9, height: 9)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(entry.item.name).font(.body.weight(.medium))
+                                Text(entry.lane.group.title)
+                                    .font(.caption2)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(.quaternary, in: Capsule())
+                            }
+                            Text("\(entry.occurrence.startDay.displayYMD) ~ \(entry.item.isPermanent ? "持续开启" : entry.occurrence.endDay.displayYMD) · \(entry.item.tableKind.shortBadge) #\(entry.item.configID)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("定位并调整") {
+                            close()
+                            model.jumpToDay(day)
+                            model.selectOccurrence(itemID: entry.item.id, occurrenceID: entry.occurrence.id, openInspector: true)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.vertical, 3)
+                }
+                .listStyle(.inset)
+            }
+        }
+        .padding(20)
+        .frame(width: 560, height: 420)
     }
 }

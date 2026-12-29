@@ -131,15 +131,20 @@ enum GitHistoryProvider {
         }
     }
 
-    static func commits(repository: GitRepositoryInfo, reference: String) throws -> [GitCommit] {
-        let data = try capture([
+    static func commits(repository: GitRepositoryInfo, reference: String, limit: Int = 300) throws -> [GitCommit] {
+        var arguments = [
             "-C", repository.repositoryRoot.path,
             "log",
             "--date=iso-strict",
-            "--pretty=format:%H%x1f%h%x1f%ad%x1f%s",
-            reference,
-            "--", repository.dataRelativePath
-        ])
+            "--pretty=format:%H%x1f%h%x1f%ad%x1f%s"
+        ]
+        if limit > 0 {
+            arguments.append(contentsOf: ["-n", String(limit)])
+        }
+        arguments.append(contentsOf: [reference, "--", repository.dataRelativePath])
+        let data = try capture(arguments)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withColonSeparatorInTime]
         return lines(data).compactMap { line in
             let fields = line.split(separator: fieldSeparator, maxSplits: 3, omittingEmptySubsequences: false)
             guard fields.count == 4 else { return nil }
@@ -147,7 +152,7 @@ enum GitHistoryProvider {
             let shortHash = String(fields[1]).trimmingCharacters(in: .whitespacesAndNewlines)
             let dateText = String(fields[2]).trimmingCharacters(in: .whitespacesAndNewlines)
             let subject = String(fields[3]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !hash.isEmpty, let date = parseDate(dateText) else { return nil }
+            guard !hash.isEmpty, let date = formatter.date(from: dateText) else { return nil }
             return GitCommit(hash: hash, shortHash: shortHash, date: date, dateText: dateText, subject: subject)
         }
     }
@@ -191,12 +196,28 @@ enum GitHistoryProvider {
             throw GitHistoryError(message: "无法读取 Git 历史配置表：\(error.localizedDescription)")
         }
 
+        // Drain stderr pipes concurrently so neither git nor tar can block on a full pipe buffer.
+        let group = DispatchGroup()
+        var archiveErrorData = Data()
+        var extractErrorData = Data()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            archiveErrorData = archiveError.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            extractErrorData = extractError.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
         archive.waitUntilExit()
         archivePipe.fileHandleForWriting.closeFile()
         extractor.waitUntilExit()
-        let archiveDetails = String(decoding: archiveError.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        group.wait()
+        let archiveDetails = String(decoding: archiveErrorData, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let extractDetails = String(decoding: extractError.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let extractDetails = String(decoding: extractErrorData, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard archive.terminationStatus == 0 else {
             try? manager.removeItem(at: root)
@@ -260,10 +281,24 @@ enum GitHistoryProvider {
         } catch {
             throw GitHistoryError(message: "无法启动 Git：\(error.localizedDescription)")
         }
-        let data = standardOutput.fileHandleForReading.readDataToEndOfFile()
+        // Drain stdout and stderr concurrently to avoid pipe deadlocks on verbose git diagnostics.
+        let group = DispatchGroup()
+        var data = Data()
+        var errorData = Data()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            data = standardOutput.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errorData = standardError.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
         process.waitUntilExit()
+        group.wait()
         guard process.terminationStatus == 0 else {
-            let details = String(decoding: standardError.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let details = String(decoding: errorData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             throw GitHistoryError(message: details.isEmpty ? "Git 命令执行失败。" : details)
         }

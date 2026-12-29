@@ -66,6 +66,39 @@ enum UpdateInstaller {
         didLaunchAfterUpdate = true
         return true
     }
+
+    /// Remove stale backup/staging bundles left in the parent directory after previous updates
+    /// once the new app has started cleanly, plus expired DECT-Update-* temp directories.
+    static func cleanupStaleArtifacts() {
+        let bundleURL = Bundle.main.bundleURL.standardizedFileURL
+        DispatchQueue.global(qos: .utility).async {
+            let manager = FileManager.default
+            let now = Date()
+            if bundleURL.pathExtension == "app" {
+                let parent = bundleURL.deletingLastPathComponent()
+                if let entries = try? manager.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.contentModificationDateKey], options: []) {
+                    for url in entries {
+                        let name = url.lastPathComponent
+                        guard (name.hasPrefix(".DECT-previous-") && name.hasSuffix(".backup")) ||
+                              (name.hasPrefix(".DECT-update-") && name.hasSuffix(".app")) else { continue }
+                        let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        if now.timeIntervalSince(modified) > 15 {
+                            try? manager.removeItem(at: url)
+                        }
+                    }
+                }
+            }
+            let temp = manager.temporaryDirectory
+            if let entries = try? manager.contentsOfDirectory(at: temp, includingPropertiesForKeys: [.contentModificationDateKey], options: []) {
+                for url in entries where url.lastPathComponent.hasPrefix("DECT-Update-") {
+                    let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    if now.timeIntervalSince(modified) > 3600 {
+                        try? manager.removeItem(at: url)
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct PublishedRelease: Decodable {
@@ -154,6 +187,7 @@ final class AppUpdater: ObservableObject {
     var hasUpdate: Bool { release.map { Self.isNewer($0.tag_name, than: Self.currentVersion) } ?? false }
     func start() {
         guard !started else { return }; started = true
+        UpdateInstaller.cleanupStaleArtifacts()
         if shouldPresentReleaseNotesOnLaunch {
             showReleaseNotes()
         }
@@ -355,6 +389,7 @@ final class AppUpdater: ObservableObject {
             // Stage on the destination volume so replacement is a rename.
             let staged = destination.deletingLastPathComponent().appendingPathComponent(".DECT-update-\(UUID().uuidString).app")
             let previous = destination.deletingLastPathComponent().appendingPathComponent(".DECT-previous-\(UUID().uuidString).backup")
+            defer { if !handedOff { try? manager.removeItem(at: staged) } }
             try manager.copyItem(at: candidate, to: staged)
             let script = root.appendingPathComponent("install.sh")
             try UpdateInstaller.script.write(to: script, atomically: true, encoding: .utf8)

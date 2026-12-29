@@ -38,11 +38,17 @@ final class TableWorkspaceModel: ObservableObject {
     private var metadata: [String: ProjectTable] = [:]
     private var observers: [String: AnyCancellable] = [:]
     private var monitor: AnyCancellable?
+    private var activeObserver: NSObjectProtocol?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     init() {
         monitor = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect().sink { [weak self] _ in
-            guard let self else { return }
-            for id in self.openIDs { self.documents[id]?.refreshIfChanged() }
+            guard let self, NSApp.isActive, !self.openIDs.isEmpty else { return }
+            self.refreshVisibleDocuments()
+        }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.refreshVisibleDocuments() }
         }
         let pressureSource = DispatchSource.makeMemoryPressureSource(
             eventMask: [.normal, .warning, .critical], queue: .main)
@@ -57,6 +63,13 @@ final class TableWorkspaceModel: ObservableObject {
         }
         pressureSource.resume()
         memoryPressureSource = pressureSource
+    }
+    deinit {
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+    }
+    private func refreshVisibleDocuments() {
+        let targets = split ? openIDs : (activeID.map { [$0] } ?? [])
+        for id in targets { documents[id]?.refreshIfChanged() }
     }
     var hasPendingChanges: Bool { documents.values.contains { $0.hasPendingChanges } }
     var isBusy: Bool { documents.values.contains(where: \.isBusy) }
@@ -77,7 +90,17 @@ final class TableWorkspaceModel: ObservableObject {
         metadata[table.id] = table
         if documents[table.id] == nil {
             let editor = GridEditorModel(); documents[table.id] = editor
-            observers[table.id] = editor.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+            // Only forward tab-chrome state changes (dirty indicator / busy state)
+            // so cell selection and typing stay local to the active GridEditorView.
+            observers[table.id] = Publishers.CombineLatest4(
+                editor.$changes.map(\.isEmpty),
+                editor.$insertions.map(\.isEmpty),
+                editor.$sheetDrafts.map(\.isEmpty),
+                editor.$isBusy
+            )
+            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 && $0.2 == $1.2 && $0.3 == $1.3 }
+            .dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }
             editor.load(table.fileURL)
         } else if !wasOpen {
             documents[table.id]?.refreshIfChanged()
@@ -268,7 +291,9 @@ struct TableWorkspaceView: View {
                     }
                 }
                 Button("从文件选择…") {
-                    let panel = NSOpenPanel(); panel.allowedFileTypes = ["xlsx"]; panel.allowsMultipleSelection = true
+                    let panel = NSOpenPanel()
+                    panel.allowedContentTypes = [UTType(filenameExtension: "xlsx") ?? .data]
+                    panel.allowsMultipleSelection = true
                     if panel.runModal() == .OK { for url in panel.urls { workspace.openFile(url, label: url.deletingLastPathComponent().lastPathComponent) }; workspace.showsPeerPicker = false }
                 }
             }.padding(16).frame(width: 450, height: 480)
@@ -488,15 +513,27 @@ struct WorkspaceRootView: View {
     @StateObject private var schedule = ActivityScheduleViewModel()
     @StateObject private var cloud = GitLabCloudModel()
     @State private var audioDropTargeted = false
+    @State private var projectCapabilities = ProjectCapabilities()
     @AppStorage("workspaceSection") private var section = "tables"
     private let exportButtonHeight: CGFloat = 30
     private struct LocalInventory: Equatable {
         let projects: [URL]
         let ready: Bool
     }
+    private struct ProjectCapabilities: Equatable {
+        var projectID: String? = nil
+        var scheduleAvailable = false
+        var frameworkAvailable = false
+        var hasFrameworkTables = false
+    }
+    private struct CapabilityProbeKey: Equatable {
+        let projectID: String?
+        let hasScanned: Bool
+        let isExporting: Bool
+    }
 
     private var scheduleAvailable: Bool {
-        cloud.selectedProject == nil && ActivityScheduleResolver.resolve(exporter.selectedProject) != nil
+        cloud.selectedProject == nil && projectCapabilities.scheduleAvailable
     }
 
     var body: some View {
@@ -529,8 +566,8 @@ struct WorkspaceRootView: View {
                     }.buttonStyle(.borderedProminent).disabled(cloud.selectedProject != nil || exporter.selectedProject == nil || exporter.isExporting || language.isBusy || workspace.isBusy || schedule.isWriting)
                         .controlSize(.regular).frame(height: exportButtonHeight)
                         .keyboardShortcut(.return, modifiers: .command)
-                    let frameworkAvailable = exporter.selectedProject.flatMap(ProjectConfigurationResolver.frameworkLayout(in:)) != nil
-                    if cloud.selectedProject != nil || exporter.selectedProject.map(ProjectConfigurationResolver.hasFrameworkTables(in:)) == true {
+                    let frameworkAvailable = projectCapabilities.frameworkAvailable
+                    if cloud.selectedProject != nil || projectCapabilities.hasFrameworkTables {
                         Button { if let project = exporter.selectedProject { runExport(project, kind: .framework) } } label: {
                             Label(exporter.isExporting && exporter.activeExportKind == .framework ? "正在导出框架表…" : "导出框架表", systemImage: "square.stack.3d.up")
                         }
@@ -604,6 +641,22 @@ struct WorkspaceRootView: View {
         }
         .onChange(of: scheduleAvailable) { _, available in
             if !available && section == "schedule" { section = "tables" }
+        }
+        .task(id: CapabilityProbeKey(projectID: exporter.selectedProject?.id, hasScanned: exporter.hasScanned, isExporting: exporter.isExporting)) {
+            guard let project = exporter.selectedProject else {
+                projectCapabilities = ProjectCapabilities()
+                return
+            }
+            let probed = await Task.detached(priority: .utility) {
+                ProjectCapabilities(
+                    projectID: project.id,
+                    scheduleAvailable: ActivityScheduleResolver.resolve(project) != nil,
+                    frameworkAvailable: ProjectConfigurationResolver.frameworkLayout(in: project) != nil,
+                    hasFrameworkTables: ProjectConfigurationResolver.hasFrameworkTables(in: project)
+                )
+            }.value
+            guard exporter.selectedProject?.id == project.id else { return }
+            projectCapabilities = probed
         }
         .task(id: LocalInventory(projects: exporter.projects.map(\.rootURL), ready: exporter.hasScanned)) {
             await cloud.setLocalProjects(exporter.projects, ready: exporter.hasScanned)
@@ -753,7 +806,17 @@ struct WorkspaceRootView: View {
                         workspace.openFile(url, label: label)
                         section = "tables"
                     }
-                default: ExportLogWorkspace(model: exporter)
+                default: ExportLogWorkspace(model: exporter, project: exporter.selectedProject) { url, row in
+                    workspace.openFile(url, label: exporter.selectedProject?.name ?? url.deletingLastPathComponent().lastPathComponent)
+                    section = "tables"
+                    if let row, row > 0 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            if let id = workspace.activeID, let editor = workspace.editor(id) {
+                                editor.jumpTo(GridAddress(row: row - 1, column: 0))
+                            }
+                        }
+                    }
+                }
                 }
     }
 
@@ -992,8 +1055,63 @@ private struct WorkspaceSectionPicker: NSViewRepresentable {
     }
 }
 
+struct ExportLogErrorTarget: Identifiable, Hashable {
+    let id: String
+    let fileName: String
+    let fileURL: URL
+    let row: Int?
+    let label: String
+}
+
 struct ExportLogWorkspace: View {
     @ObservedObject var model: ExportViewModel
+    var project: ExportProject? = nil
+    var onOpenTable: ((URL, Int?) -> Void)? = nil
+
+    private static let xlsxErrorRegex = try! NSRegularExpression(
+        pattern: #"([A-Za-z0-9_\-\u4e00-\u9fff]+\.xlsx)(?:[^\n]{0,60}?(?:row|line|行)\s*[:=#]?\s*([0-9]+))?"#,
+        options: [.caseInsensitive]
+    )
+
+    private var detectedErrorTargets: [ExportLogErrorTarget] {
+        guard let project, !model.log.isEmpty, onOpenTable != nil else { return [] }
+        let errorLines = model.log.split(whereSeparator: \.isNewline).filter { line in
+            let lower = line.lowercased()
+            return lower.contains(".xlsx") && (lower.contains("error") || lower.contains("exception") || lower.contains("fail") || line.contains("错误") || line.contains("失败"))
+        }
+        guard !errorLines.isEmpty else { return [] }
+        var seen = Set<String>()
+        var targets: [ExportLogErrorTarget] = []
+        let dataRoot = project.dataRootURL
+        for line in errorLines {
+            let text = String(line)
+            let ns = text as NSString
+            let matches = Self.xlsxErrorRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            for match in matches {
+                let fileName = ns.substring(with: match.range(at: 1))
+                let row: Int? = match.range(at: 2).location != NSNotFound ? Int(ns.substring(with: match.range(at: 2))) : nil
+                let key = "\(fileName.lowercased())#\(row ?? 0)"
+                guard seen.insert(key).inserted else { continue }
+                if let url = locateWorkbook(named: fileName, under: dataRoot) {
+                    let label = row.map { "\(fileName) 第 \($0) 行" } ?? fileName
+                    targets.append(ExportLogErrorTarget(id: key, fileName: fileName, fileURL: url, row: row, label: label))
+                    if targets.count >= 8 { return targets }
+                }
+            }
+        }
+        return targets
+    }
+
+    private func locateWorkbook(named fileName: String, under root: URL) -> URL? {
+        let direct = root.appendingPathComponent(fileName)
+        if FileManager.default.fileExists(atPath: direct.path) { return direct }
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { return nil }
+        for case let url as URL in enumerator {
+            if url.lastPathComponent.caseInsensitiveCompare(fileName) == .orderedSame { return url }
+        }
+        return nil
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -1004,6 +1122,31 @@ struct ExportLogWorkspace: View {
                 Button("清空") { model.clearLog() }.disabled(model.isExporting || model.log.isEmpty)
                 if model.isExporting { Button("停止导表", role: .destructive) { model.stopExport() } }
             }.padding(16)
+            let targets = detectedErrorTargets
+            if !targets.isEmpty, let onOpenTable {
+                Divider()
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Label("报错表直达", systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                        ForEach(targets) { target in
+                            Button {
+                                onOpenTable(target.fileURL, target.row)
+                            } label: {
+                                Label(target.label, systemImage: "arrow.right.doc.on.clipboard")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(.red)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                }
+                .background(Color.red.opacity(0.06))
+            }
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {

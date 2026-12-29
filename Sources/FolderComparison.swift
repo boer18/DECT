@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum ComparisonStatus: String, CaseIterable {
     case changed = "修改", added = "新增", removed = "删除", same = "相同", failed = "未完成"
@@ -223,22 +224,9 @@ enum FolderComparer {
                 throw WorkspaceError(message: "工作表关联缺失，无法完整对比。")
             }
             let data = try GridWorkbookIO.entry(path, in: file)
-            let values = try SheetRowsParser.parse(data, sharedStrings: shared)
-            let xml = try GridWorkbookIO.document(data)
-            var cells: [GridAddress: GridCell] = [:], maxRow = 0, maxColumn = 0
-            for case let node as XMLElement in try xml.nodes(forXPath: "//*[local-name()='sheetData']/*[local-name()='row']/*[local-name()='c']") {
-                guard let ref = node.attribute(forName: "r")?.stringValue, let address = GridAddress(ref) else { continue }
-                let value = values[address.row + 1]?[address.column] ?? ""
-                let formulaNode = GridWorkbookIO.elements(node, "f").first
-                if !value.isEmpty || formulaNode != nil {
-                    let kind = node.attribute(forName: "t")?.stringValue ?? "n"
-                    cells[address] = GridCell(text: value, formula: formulaNode != nil, formulaText: formulaNode?.xmlString,
-                        valueKind: ["s", "inlineStr", "str"].contains(kind) ? "text" : kind)
-                    maxRow = max(maxRow, address.row); maxColumn = max(maxColumn, address.column)
-                }
-            }
-            sheets.append(ComparedSheet(name: name, cells: cells,
-                                        rowCount: maxRow + 1, columnCount: maxColumn + 1))
+            let parsed = try SheetCellsParser.parse(data, sharedStrings: shared, includeFormulaXML: true)
+            sheets.append(ComparedSheet(name: name, cells: parsed.cells,
+                                        rowCount: parsed.maxRow + 1, columnCount: parsed.maxColumn + 1))
         }
         guard try GridWorkbookIO.fingerprint(file) == fingerprint else { throw WorkspaceError(message: "对比期间文件已变化，请重新对比。") }
         return sheets
@@ -710,21 +698,46 @@ final class FolderComparisonModel: ObservableObject {
                 }
                 let old = try roots.old.catalog(), new = try roots.new.catalog()
                 let paths = Set(old.keys).union(new.keys).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                let total = paths.count
+                let workerCount = max(2, min(6, ProcessInfo.processInfo.activeProcessorCount))
+                let semaphore = DispatchSemaphore(value: workerCount)
+                let group = DispatchGroup()
+                let stateLock = NSLock()
+                var resultsByIndex = [ComparedFile?](repeating: nil, count: total)
+                var completedCount = 0
+
                 for (index, path) in paths.enumerated() {
                     try token.check()
-                    let result = FolderComparer.compare(path: path, oldURL: old[path], newURL: new[path], alignKeys: align, cancellation: token)
-                    DispatchQueue.main.async {
-                        guard self.cancellation === token else { return }
-                        self.files.append(result); self.progress = Double(index + 1) / Double(max(1, paths.count))
-                        self.status = "\(index + 1)/\(paths.count) · \(path)"
-                        if self.selectedID == nil && result.status != .same { self.select(result.id) }
+                    semaphore.wait()
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        defer { semaphore.signal(); group.leave() }
+                        if (try? token.check()) == nil { return }
+                        let result = FolderComparer.compare(path: path, oldURL: old[path], newURL: new[path], alignKeys: align, cancellation: token)
+                        stateLock.lock()
+                        resultsByIndex[index] = result
+                        completedCount += 1
+                        let done = completedCount
+                        let orderedSnapshot = resultsByIndex.compactMap { $0 }
+                        stateLock.unlock()
+                        DispatchQueue.main.async {
+                            guard self.cancellation === token else { return }
+                            self.files = orderedSnapshot
+                            self.progress = Double(done) / Double(max(1, total))
+                            self.status = "\(done)/\(total) · \(path)"
+                            if self.selectedID == nil && result.status != .same { self.select(result.id) }
+                        }
                     }
                 }
+                group.wait()
+                try token.check()
+                let finalFiles = resultsByIndex.compactMap { $0 }
                 DispatchQueue.main.async {
                     guard self.cancellation === token else {
                         if let temporaryRoot, self.gitSnapshotRoot != temporaryRoot { GitHistoryProvider.removeSnapshot(at: temporaryRoot) }
                         return
                     }
+                    self.files = finalFiles
                     self.isRunning = false
                     let failed = self.files.filter { $0.status == .failed }.count
                     self.status = paths.isEmpty ? "目录中没有识别到表格文件。" : "\(completionPrefix)：\(paths.count) 个文件 · \(failed) 个未完成 · 仅比较数据、类型和公式，忽略配色等格式"
@@ -764,7 +777,9 @@ final class FolderComparisonModel: ObservableObject {
         else { sheetFilter = "全部工作表" }
     }
     func exportReport() {
-        let panel = NSSavePanel(); panel.nameFieldStringValue = "配置表版本差异.csv"; panel.allowedFileTypes = ["csv"]
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "配置表版本差异.csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         func quote(_ value: String) -> String { "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
         var records: [[String]] = [["文件", "状态", "工作表", "位置", "ID/key", "历史值", "当前值", "说明"]]
@@ -791,11 +806,24 @@ private enum ComparisonCanvasMetrics {
 }
 
 final class ComparisonTableContentView: NSView {
+    private static let headerFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    private static let bodyFont = NSFont.systemFont(ofSize: 12)
+    private static let badgeFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
+    private static let diffFont = NSFont.systemFont(ofSize: 11)
+    private static let diffArrowFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+    private static let leftParagraph: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle(); p.alignment = .left; p.lineBreakMode = .byTruncatingTail; return p
+    }()
+    private static let centerParagraph: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle(); p.alignment = .center; p.lineBreakMode = .byTruncatingTail; return p
+    }()
+
     private(set) var projection: ComparisonTableProjection?
     private(set) var query = ""
     private(set) var zoom: CGFloat = 1.0
     private(set) var activeAddress: GridAddress?
     private var columnWidths: [Int: CGFloat] = [:]
+    private var columnOffsets: [CGFloat] = [ComparisonCanvasMetrics.rowHeaderWidth]
     var onColumnResize: ((Int, CGFloat) -> Void)?
     private var resizingColumn: Int?
     private var resizeStartX: CGFloat = 0
@@ -822,11 +850,24 @@ final class ComparisonTableContentView: NSView {
         self.columnWidths = columnWidths
         self.activeAddress = activeAddress
         self.onColumnResize = onColumnResize
+        rebuildColumnOffsets(for: projection)
         let width = contentWidth(for: projection) * self.zoom
         let height = (ComparisonCanvasMetrics.headerHeight + CGFloat(projection.rowCount) * ComparisonCanvasMetrics.rowHeight) * self.zoom
         setFrameSize(NSSize(width: max(1, width), height: max(1, height)))
         resetCursorRects()
         needsDisplay = true
+    }
+
+    private func rebuildColumnOffsets(for projection: ComparisonTableProjection) {
+        var offsets: [CGFloat] = []
+        offsets.reserveCapacity(projection.columnCount + 1)
+        var x = ComparisonCanvasMetrics.rowHeaderWidth
+        offsets.append(x)
+        for column in 0..<projection.columnCount {
+            x += columnWidth(column)
+            offsets.append(x)
+        }
+        columnOffsets = offsets
     }
 
     func updateZoom(_ zoom: CGFloat) {
@@ -851,20 +892,34 @@ final class ComparisonTableContentView: NSView {
     }
 
     private func columnOrigin(_ column: Int) -> CGFloat {
-        ComparisonCanvasMetrics.rowHeaderWidth + (0..<max(0, column)).reduce(CGFloat.zero) {
-            $0 + columnWidth($1)
-        }
+        if column >= 0, column < columnOffsets.count { return columnOffsets[column] }
+        return ComparisonCanvasMetrics.rowHeaderWidth
     }
 
-    private func columnRect(_ column: Int) -> NSRect {
-        NSRect(x: columnOrigin(column), y: 0, width: columnWidth(column),
+    private func columnRect(_ column: Int, y: CGFloat = 0) -> NSRect {
+        NSRect(x: columnOrigin(column), y: y, width: columnWidth(column),
                height: ComparisonCanvasMetrics.headerHeight)
     }
 
     private func contentWidth(for projection: ComparisonTableProjection) -> CGFloat {
-        ComparisonCanvasMetrics.rowHeaderWidth + (0..<projection.columnCount).reduce(CGFloat.zero) {
-            $0 + columnWidth($1)
+        columnOffsets.last ?? ComparisonCanvasMetrics.rowHeaderWidth
+    }
+
+    private func visibleColumnRange(minX: CGFloat, maxX: CGFloat, columnCount: Int) -> (Int, Int) {
+        guard columnCount > 0, columnOffsets.count > columnCount else { return (1, 0) }
+        var lo = 0, hi = columnCount
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if columnOffsets[mid + 1] < minX { lo = mid + 1 } else { hi = mid }
         }
+        let first = max(0, lo - 1)
+        lo = first; hi = columnCount
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if columnOffsets[mid] <= maxX { lo = mid + 1 } else { hi = mid }
+        }
+        let last = min(columnCount - 1, lo)
+        return (first, last)
     }
 
     private func cellRect(row: Int, column: Int) -> NSRect {
@@ -909,7 +964,8 @@ final class ComparisonTableContentView: NSView {
         let scale = Self.clampedZoom(zoom)
         let logicalX = point.x / scale
         let logicalY = point.y / scale
-        guard logicalY <= ComparisonCanvasMetrics.headerHeight else {
+        let stickyHeaderY = visibleRect.minY / scale
+        guard logicalY >= stickyHeaderY && logicalY <= stickyHeaderY + ComparisonCanvasMetrics.headerHeight else {
             super.mouseDown(with: event)
             return
         }
@@ -938,6 +994,7 @@ final class ComparisonTableContentView: NSView {
         columnWidths[column] = width
         onColumnResize?(column, width)
         if let projection {
+            rebuildColumnOffsets(for: projection)
             setFrameSize(NSSize(width: max(1, contentWidth(for: projection) * Self.clampedZoom(zoom)),
                                 height: frame.height))
         }
@@ -961,17 +1018,17 @@ final class ComparisonTableContentView: NSView {
             width: dirtyRect.width / scale,
             height: dirtyRect.height / scale
         )
-        var firstColumn = projection.columnCount
-        var lastColumn = -1
-        for column in 0..<projection.columnCount {
-            let rect = columnRect(column)
-            if rect.maxX >= logicalRect.minX, rect.minX <= logicalRect.maxX {
-                firstColumn = min(firstColumn, column)
-                lastColumn = max(lastColumn, column)
-            }
-        }
-        if firstColumn < projection.columnCount { firstColumn = max(0, firstColumn - 1) }
-        if lastColumn >= 0 { lastColumn = min(projection.columnCount - 1, lastColumn + 1) }
+        let logicalVisible = NSRect(
+            x: visibleRect.minX / scale,
+            y: visibleRect.minY / scale,
+            width: visibleRect.width / scale,
+            height: visibleRect.height / scale
+        )
+        let (firstColumn, lastColumn) = visibleColumnRange(
+            minX: logicalRect.minX,
+            maxX: logicalRect.maxX,
+            columnCount: projection.columnCount
+        )
         let firstRow = max(0, Int(floor((logicalRect.minY - ComparisonCanvasMetrics.headerHeight) / ComparisonCanvasMetrics.rowHeight)) - 1)
         let lastRow = min(projection.rowCount - 1,
             Int(ceil((logicalRect.maxY - ComparisonCanvasMetrics.headerHeight) / ComparisonCanvasMetrics.rowHeight)) + 1)
@@ -988,36 +1045,48 @@ final class ComparisonTableContentView: NSView {
             }
         }
 
-        if logicalRect.minY <= ComparisonCanvasMetrics.headerHeight,
-           logicalRect.maxY >= 0,
-           firstColumn <= lastColumn {
-            for column in firstColumn...lastColumn {
-                let rect = columnRect(column)
+        // Sticky column header strip pinned to the top of the visible viewport.
+        let headerY = max(0, logicalVisible.minY)
+        let (visFirstCol, visLastCol) = visibleColumnRange(
+            minX: logicalVisible.minX,
+            maxX: logicalVisible.maxX,
+            columnCount: projection.columnCount
+        )
+        if visFirstCol <= visLastCol {
+            for column in visFirstCol...visLastCol {
+                let rect = columnRect(column, y: headerY)
+                NSColor.textBackgroundColor.setFill()
+                rect.fill()
                 drawHeader(GridAddress.columnName(column), kind: projection.columnKind(column), in: rect)
             }
         }
 
-        if logicalRect.minX <= ComparisonCanvasMetrics.rowHeaderWidth,
-           logicalRect.maxX >= 0,
-           firstRow <= lastRow {
-            for row in firstRow...lastRow {
+        // Sticky row number strip pinned to the left edge of the visible viewport.
+        let headerX = max(0, logicalVisible.minX)
+        let visFirstRow = max(0, Int(floor((logicalVisible.minY - ComparisonCanvasMetrics.headerHeight) / ComparisonCanvasMetrics.rowHeight)))
+        let visLastRow = min(projection.rowCount - 1,
+            Int(ceil((logicalVisible.maxY - ComparisonCanvasMetrics.headerHeight) / ComparisonCanvasMetrics.rowHeight)))
+        if visFirstRow <= visLastRow {
+            for row in visFirstRow...visLastRow {
                 let rect = NSRect(
-                    x: 0,
+                    x: headerX,
                     y: ComparisonCanvasMetrics.headerHeight + CGFloat(row) * ComparisonCanvasMetrics.rowHeight,
                     width: ComparisonCanvasMetrics.rowHeaderWidth,
                     height: ComparisonCanvasMetrics.rowHeight
                 )
+                NSColor.textBackgroundColor.setFill()
+                rect.fill()
                 drawHeader(String(row + 1), kind: projection.rowKind(row), in: rect)
             }
         }
 
-        if logicalRect.minX <= ComparisonCanvasMetrics.rowHeaderWidth,
-           logicalRect.maxX >= 0,
-           logicalRect.minY <= ComparisonCanvasMetrics.headerHeight,
-           logicalRect.maxY >= 0 {
-            drawHeader("行", kind: .same, in: NSRect(x: 0, y: 0,
-                width: ComparisonCanvasMetrics.rowHeaderWidth, height: ComparisonCanvasMetrics.headerHeight))
-        }
+        // Sticky top-left corner cell.
+        let cornerRect = NSRect(x: headerX, y: headerY,
+                                width: ComparisonCanvasMetrics.rowHeaderWidth,
+                                height: ComparisonCanvasMetrics.headerHeight)
+        NSColor.textBackgroundColor.setFill()
+        cornerRect.fill()
+        drawHeader("行", kind: .same, in: cornerRect)
         context?.restoreGState()
     }
 
@@ -1025,7 +1094,7 @@ final class ComparisonTableContentView: NSView {
         kind.nsHeaderColor.setFill()
         NSBezierPath(rect: rect).fill()
         drawText(text, in: rect.insetBy(dx: 4, dy: 3), color: .labelColor,
-                 font: NSFont.systemFont(ofSize: 12, weight: .medium), alignment: .center)
+                 font: Self.headerFont, alignment: .center)
         stroke(rect)
     }
 
@@ -1042,32 +1111,32 @@ final class ComparisonTableContentView: NSView {
         switch kind {
         case .same:
             drawText(new.isEmpty ? old : new, in: content, color: .labelColor,
-                     font: NSFont.systemFont(ofSize: 12))
+                     font: Self.bodyFont)
         case .added:
             drawText("新增", in: NSRect(x: content.minX, y: content.minY,
                 width: content.width, height: 14), color: .systemGreen,
-                font: NSFont.systemFont(ofSize: 10, weight: .semibold))
+                font: Self.badgeFont)
             drawText(displayValue(new), in: NSRect(x: content.minX, y: content.minY + 15,
                 width: content.width, height: max(1, content.height - 15)), color: .labelColor,
-                font: NSFont.systemFont(ofSize: 12))
+                font: Self.bodyFont)
         case .removed:
             drawText("删除", in: NSRect(x: content.minX, y: content.minY,
                 width: content.width, height: 14), color: .systemRed,
-                font: NSFont.systemFont(ofSize: 10, weight: .semibold))
+                font: Self.badgeFont)
             drawText(displayValue(old), in: NSRect(x: content.minX, y: content.minY + 15,
                 width: content.width, height: max(1, content.height - 15)), color: .labelColor,
-                font: NSFont.systemFont(ofSize: 12))
+                font: Self.bodyFont)
         case .modified:
             let segment = max(1, (content.height - 4) / 3)
             drawText(displayValue(old), in: NSRect(x: content.minX, y: content.minY,
                 width: content.width, height: segment), color: .secondaryLabelColor,
-                font: NSFont.systemFont(ofSize: 11))
+                font: Self.diffFont)
             drawText("↓", in: NSRect(x: content.minX, y: content.minY + segment,
                 width: content.width, height: segment), color: .systemPurple,
-                font: NSFont.systemFont(ofSize: 11, weight: .semibold))
+                font: Self.diffArrowFont)
             drawText(displayValue(new), in: NSRect(x: content.minX, y: content.minY + segment * 2,
                 width: content.width, height: segment), color: .labelColor,
-                font: NSFont.systemFont(ofSize: 11))
+                font: Self.diffFont)
         }
 
         if activeAddress == address {
@@ -1087,13 +1156,10 @@ final class ComparisonTableContentView: NSView {
     private func drawText(_ text: String, in rect: NSRect, color: NSColor,
                           font: NSFont, alignment: NSTextAlignment = .left) {
         guard !text.isEmpty, rect.width > 2, rect.height > 2 else { return }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = alignment
-        paragraph.lineBreakMode = .byTruncatingTail
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: color,
-            .paragraphStyle: paragraph
+            .paragraphStyle: alignment == .center ? Self.centerParagraph : Self.leftParagraph
         ]
         (text as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading],
                                 attributes: attributes, context: nil)
@@ -1121,6 +1187,7 @@ final class ComparisonCanvasScrollView: NSScrollView {
     var zoomHandler: ((CGFloat) -> Void)?
     private var gestureStartZoom: CGFloat = 1.0
     private var contentIdentity = ""
+    private var boundsObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1132,6 +1199,10 @@ final class ComparisonCanvasScrollView: NSScrollView {
         configure()
     }
 
+    deinit {
+        if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
+    }
+
     private func configure() {
         documentView = canvasView
         hasVerticalScroller = true
@@ -1141,6 +1212,14 @@ final class ComparisonCanvasScrollView: NSScrollView {
         drawsBackground = true
         backgroundColor = .textBackgroundColor
         borderType = .lineBorder
+        contentView.postsBoundsChangedNotifications = true
+        boundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: contentView,
+            queue: .main
+        ) { [weak self] _ in
+            self?.canvasView.needsDisplay = true
+        }
         addGestureRecognizer(NSMagnificationGestureRecognizer(target: self, action: #selector(handleMagnification(_:))))
     }
 
@@ -1339,8 +1418,8 @@ struct ComparisonSheetTableView: View {
             ComparisonTableCanvas(identity: identity, projection: projection, query: query, zoom: zoom,
                                   columnWidths: columnWidths, activeAddress: activeAddress,
                                   onZoom: onZoom, onColumnResize: onColumnResize)
-                .frame(minHeight: 360, idealHeight: 560, maxHeight: 720)
-        }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -1580,21 +1659,19 @@ struct FolderComparisonView: View {
                     ContentUnavailableView("没有可展示的工作表", systemImage: "tablecells", description: Text(file.note))
                 } else if let selectedSheet {
                     let projection = model.projection(for: file, sheetName: selectedSheet)
-                    ScrollView(.vertical) {
-                        ComparisonSheetTableView(
-                            identity: "\(file.id)#\(selectedSheet)",
-                            projection: projection,
-                            sheetName: selectedSheet,
-                            query: model.cellQuery,
-                            zoom: model.comparisonZoom,
-                            columnWidths: model.comparisonWidths(for: file, sheetName: selectedSheet),
-                            activeAddress: model.activeDifference?.primaryAddress,
-                            onZoom: { model.setComparisonZoom($0) },
-                            onColumnResize: { column, width in
-                                model.setComparisonColumnWidth(width, column: column, file: file, sheetName: selectedSheet)
-                            })
-                        .padding(14)
-                    }
+                    ComparisonSheetTableView(
+                        identity: "\(file.id)#\(selectedSheet)",
+                        projection: projection,
+                        sheetName: selectedSheet,
+                        query: model.cellQuery,
+                        zoom: model.comparisonZoom,
+                        columnWidths: model.comparisonWidths(for: file, sheetName: selectedSheet),
+                        activeAddress: model.activeDifference?.primaryAddress,
+                        onZoom: { model.setComparisonZoom($0) },
+                        onColumnResize: { column, width in
+                            model.setComparisonColumnWidth(width, column: column, file: file, sheetName: selectedSheet)
+                        })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }.padding(14)
         } else {

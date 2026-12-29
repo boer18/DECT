@@ -98,6 +98,152 @@ struct WorkspaceError: LocalizedError {
 
 /// The workbook stays at its original project path. Only edited cells in the
 /// selected sheet change; all other ZIP members are carried over byte for byte.
+final class SheetCellsParser: NSObject, XMLParserDelegate {
+    struct ParsedSheet {
+        let cells: [GridAddress: GridCell]
+        let maxRow: Int
+        let maxColumn: Int
+        let cachedTextBytes: Int
+    }
+
+    private let sharedStrings: [String]
+    private let includeFormulaXML: Bool
+    private var cells: [GridAddress: GridCell] = [:]
+    private var maxRow = 0
+    private var maxColumn = 0
+    private var cachedTextBytes = 0
+
+    private var inSheetData = false
+    private var currentAddress: GridAddress?
+    private var currentType = "n"
+    private var currentValue = ""
+    private var hasFormula = false
+    private var currentFormula = ""
+    private var currentFormulaAttrs: [String: String] = [:]
+    private var inFormula = false
+    private var inValue = false
+    private var inInlineString = false
+    private var inInlineText = false
+    private var inPhonetic = false
+
+    private init(sharedStrings: [String], includeFormulaXML: Bool) {
+        self.sharedStrings = sharedStrings
+        self.includeFormulaXML = includeFormulaXML
+    }
+
+    static func parse(_ data: Data, sharedStrings: [String], includeFormulaXML: Bool = false) throws -> ParsedSheet {
+        let delegate = SheetCellsParser(sharedStrings: sharedStrings, includeFormulaXML: includeFormulaXML)
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        guard parser.parse() else {
+            throw WorkspaceError(message: "无法解析工作表 XML：\(parser.parserError?.localizedDescription ?? "格式无效")")
+        }
+        return ParsedSheet(
+            cells: delegate.cells,
+            maxRow: delegate.maxRow,
+            maxColumn: delegate.maxColumn,
+            cachedTextBytes: delegate.cachedTextBytes
+        )
+    }
+
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        switch localXMLName(name) {
+        case "sheetData":
+            inSheetData = true
+        case "c" where inSheetData:
+            if let reference = attributeDict["r"], let address = GridAddress(reference) {
+                currentAddress = address
+                currentType = attributeDict["t"] ?? "n"
+                currentValue = ""
+                hasFormula = false
+                currentFormula = ""
+                currentFormulaAttrs = [:]
+                inFormula = false
+                inValue = false
+                inInlineString = false
+                inInlineText = false
+                inPhonetic = false
+            } else {
+                currentAddress = nil
+            }
+        case "f" where currentAddress != nil:
+            hasFormula = true
+            inFormula = true
+            currentFormula = ""
+            if includeFormulaXML { currentFormulaAttrs = attributeDict }
+        case "v" where currentAddress != nil:
+            inValue = true
+        case "is" where currentAddress != nil:
+            inInlineString = true
+        case "rPh" where inInlineString:
+            inPhonetic = true
+        case "t" where currentAddress != nil && (inInlineString || currentType == "inlineStr") && !inPhonetic:
+            inInlineText = true
+        default:
+            break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if inFormula {
+            currentFormula += string
+        } else if inValue || inInlineText {
+            currentValue += string
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName qName: String?) {
+        switch localXMLName(name) {
+        case "rPh":
+            inPhonetic = false
+        case "f":
+            inFormula = false
+        case "v":
+            inValue = false
+        case "t":
+            inInlineText = false
+        case "is":
+            inInlineString = false
+        case "c":
+            guard let address = currentAddress else { return }
+            let text: String
+            if currentType == "s" {
+                let index = Int(currentValue.trimmingCharacters(in: .whitespacesAndNewlines))
+                text = index.flatMap { sharedStrings.indices.contains($0) ? sharedStrings[$0] : nil } ?? ""
+            } else {
+                text = currentValue
+            }
+            if !text.isEmpty || hasFormula {
+                let valueKind = ["s", "inlineStr", "str"].contains(currentType) ? "text" : currentType
+                let formulaText: String?
+                if !hasFormula {
+                    formulaText = nil
+                } else if includeFormulaXML {
+                    let attrs = currentFormulaAttrs.sorted { $0.key < $1.key }
+                        .map { " \($0.key)=\"\($0.value)\"" }.joined()
+                    formulaText = currentFormula.isEmpty ? "<f\(attrs)/>" : "<f\(attrs)>\(currentFormula)</f>"
+                } else {
+                    formulaText = currentFormula
+                }
+                cells[address] = GridCell(text: text, formula: hasFormula, formulaText: formulaText, valueKind: valueKind)
+                cachedTextBytes += text.utf8.count + (formulaText?.utf8.count ?? 0)
+                if address.row > maxRow { maxRow = address.row }
+                if address.column > maxColumn { maxColumn = address.column }
+            }
+            currentAddress = nil
+            inFormula = false
+            inValue = false
+            inInlineString = false
+            inInlineText = false
+            inPhonetic = false
+        case "sheetData":
+            inSheetData = false
+        default:
+            break
+        }
+    }
+}
+
 enum GridWorkbookIO {
     static func capture(_ executable: String, _ arguments: [String], directory: URL? = nil) throws -> Data {
         let process = Process(), pipe = Pipe()
@@ -151,34 +297,12 @@ enum GridWorkbookIO {
         }
         let shared = (try? entry("xl/sharedStrings.xml", in: file)).map(SharedStringsParser.parse) ?? []
         let sheetData = try entry(sheet.archivePath, in: file)
-        let parsedRows = try SheetRowsParser.parse(sheetData, sharedStrings: shared)
-        let xml = try document(sheetData)
-        let nodes = try xml.nodes(forXPath: "//*[local-name()='sheetData']/*[local-name()='row']/*[local-name()='c']")
-        var cells: [GridAddress: GridCell] = [:], maxRow = 0, maxColumn = 0, cachedTextBytes = 0
-        for case let cell as XMLElement in nodes {
-            guard let reference = cell.attribute(forName: "r")?.stringValue, let address = GridAddress(reference) else { continue }
-            // XMLParser expands text entities consistently. XMLDocument with
-            // nodePreserveEntities can misreport stringValue around '#...&gt;'
-            // on current macOS, even while its serialized XML is correct.
-            let text = parsedRows[address.row + 1]?[address.column] ?? ""
-            let formulaNode = elements(cell, "f").first
-            let formula = formulaNode != nil
-            let formulaText = formulaNode?.stringValue
-            if !text.isEmpty || formula {
-                let kind = cell.attribute(forName: "t")?.stringValue ?? "n"
-                cells[address] = GridCell(text: text, formula: formula,
-                    formulaText: formulaText,
-                    valueKind: ["s", "inlineStr", "str"].contains(kind) ? "text" : kind)
-                cachedTextBytes += text.utf8.count + (formulaText?.utf8.count ?? 0)
-            }
-            // Ignore format-only tails which Excel can extend to row 1048576.
-            if !text.isEmpty || formula { maxRow = max(maxRow, address.row); maxColumn = max(maxColumn, address.column) }
-        }
+        let parsed = try SheetCellsParser.parse(sheetData, sharedStrings: shared)
         guard try fingerprint(file) == before else { throw WorkspaceError(message: "读取期间文件发生变化，请重新读取。") }
-        let rowCount = maxRow + 1, columnCount = maxColumn + 1
-        let estimatedCacheBytes = 1_048_576 + cells.count * 128 + cachedTextBytes
+        let rowCount = parsed.maxRow + 1, columnCount = parsed.maxColumn + 1
+        let estimatedCacheBytes = 1_048_576 + parsed.cells.count * 128 + parsed.cachedTextBytes
             + columnCount * 2_048 + min(rowCount, 1_048_576) * 16
-        return GridSnapshot(fileURL: file, fingerprint: before, sheets: sheets, sheet: sheet, cells: cells,
+        return GridSnapshot(fileURL: file, fingerprint: before, sheets: sheets, sheet: sheet, cells: parsed.cells,
                             rowCount: rowCount, columnCount: columnCount,
                             estimatedCacheBytes: estimatedCacheBytes)
     }
@@ -610,7 +734,17 @@ enum GridWorkbookIO {
                 throw WorkspaceError(message: "保存期间原表发生变化，编辑已保留，请重新核对。")
             }
             _ = try manager.replaceItemAt(snapshot.fileURL, withItemAt: replacement)
-            return try read(snapshot.fileURL, sheetPath: snapshot.sheet.archivePath)
+            let updatedFingerprint = try fingerprint(snapshot.fileURL)
+            return GridSnapshot(
+                fileURL: snapshot.fileURL,
+                fingerprint: updatedFingerprint,
+                sheets: validated.sheets,
+                sheet: validated.sheet,
+                cells: validated.cells,
+                rowCount: validated.rowCount,
+                columnCount: validated.columnCount,
+                estimatedCacheBytes: validated.estimatedCacheBytes
+            )
         }
     }
     static func formulaBody(_ value: String) -> String? {
@@ -686,20 +820,41 @@ enum GridClipboard {
     }
 }
 
+struct TableHealthIssue: Identifiable {
+    let id: String
+    let address: GridAddress
+    let kind: String
+    let detail: String
+}
+
 @MainActor
 final class GridEditorModel: ObservableObject {
+    struct SheetPendingDraft {
+        let changes: [GridAddress: String]
+        let formulaAddresses: Set<GridAddress>
+        let insertions: [GridInsertOperation]
+        let history: [EditorState]
+        let redoHistory: [EditorState]
+    }
     @Published var snapshot: GridSnapshot? { didSet { rowHeights.removeAll() } }
     @Published var changes: [GridAddress: String] = [:] { didSet { rowHeights.removeAll() } }
     @Published var insertions: [GridInsertOperation] = [] { didSet { rowHeights.removeAll() } }
+    @Published private(set) var sheetDrafts: [String: SheetPendingDraft] = [:]
     @Published var anchor = GridAddress(row: 0, column: 0)
     @Published var extent = GridAddress(row: 0, column: 0)
     @Published var isBusy = false
     @Published var message: String?
     @Published var isError = false
+    static let maxColumns = 2_048
     @Published var revision = 0
+    @Published var selectionRevision = 0
     @Published var frozenRows = 0
     @Published var frozenColumns = 0
     @Published var showingFullContent = false
+    @Published var showsReplaceBar = false
+    @Published var replaceText = ""
+    @Published var showsHealthCheck = false
+    @Published private(set) var healthIssues: [TableHealthIssue] = []
     @Published var lastFill: GridFillRecord?
     @Published var zoom: CGFloat = 1
     @Published var searchText = ""
@@ -755,7 +910,13 @@ final class GridEditorModel: ObservableObject {
     func resetCellLayout() { columnWidths = [:]; adaptiveRows = false; revision += 1 }
     var onActivate: (() -> Void)?
     private var axisSelection: String?
-    var hasPendingChanges: Bool { !changes.isEmpty || !insertions.isEmpty }
+    var hasCurrentSheetChanges: Bool { !changes.isEmpty || !insertions.isEmpty }
+    var hasPendingChanges: Bool { hasCurrentSheetChanges || !sheetDrafts.isEmpty }
+    var dirtySheetCount: Int { sheetDrafts.count + (hasCurrentSheetChanges ? 1 : 0) }
+    func hasDraft(forSheet archivePath: String) -> Bool {
+        if snapshot?.sheet.archivePath == archivePath { return hasCurrentSheetChanges }
+        return sheetDrafts[archivePath] != nil
+    }
     private func structuralRowCount() -> Int {
         var count = snapshot?.rowCount ?? 0
         for operation in insertions where operation.axis == .rows {
@@ -784,7 +945,7 @@ final class GridEditorModel: ObservableObject {
     var usedColumnCount: Int {
         let sourceCount = structuralColumnCount()
         let editedCount = (changes.keys.map(\.column).max() ?? -1) + 1
-        return min(256, max(1, max(sourceCount, editedCount)))
+        return min(Self.maxColumns, max(1, max(sourceCount, editedCount)))
     }
     private static func roundedUp(_ value: Int, toMultiple multiple: Int) -> Int {
         guard value > 0 else { return 0 }
@@ -794,13 +955,13 @@ final class GridEditorModel: ObservableObject {
         let start = extending && axisSelection == "row" ? anchor.row : row
         anchor = GridAddress(row: start, column: 0)
         extent = GridAddress(row: row, column: usedColumnCount - 1)
-        axisSelection = "row"; revision += 1
+        axisSelection = "row"; selectionRevision += 1
     }
     func selectColumns(_ column: Int, extending: Bool) {
         let start = extending && axisSelection == "column" ? anchor.column : column
         anchor = GridAddress(row: 0, column: start)
         extent = GridAddress(row: usedRowCount - 1, column: column)
-        axisSelection = "column"; revision += 1
+        axisSelection = "column"; selectionRevision += 1
     }
     func selectRowsForContextMenu(_ row: Int) -> ClosedRange<Int> {
         if axisSelection != "row" || !rows.contains(row) { selectRows(row, extending: false) }
@@ -851,12 +1012,12 @@ final class GridEditorModel: ObservableObject {
     }
     func insert(axis: GridInsertAxis, at index: Int, count: Int) {
         guard !isBusy, snapshot != nil else { return }
-        let limit = axis == .rows ? 1_048_576 : 256
+        let limit = axis == .rows ? 1_048_576 : Self.maxColumns
         let currentLimit = axis == .rows ? rowCount : columnCount
         guard count > 0, index >= 0, index <= currentLimit, index + count <= limit else {
             message = axis == .rows
                 ? "插入行超出了 Excel 支持的范围。"
-                : "内置表格最多显示 256 列，请减少插入数量。"
+                : "内置表格最多显示 \(Self.maxColumns) 列，请减少插入数量。"
             isError = true
             return
         }
@@ -941,7 +1102,7 @@ final class GridEditorModel: ObservableObject {
         revision += 1; message = "已删除 \(count) \(axis == .rows ? "行" : "列")，可用 ⌘Z 撤销。"; isError = false
         refreshSearch()
     }
-    private struct EditorState {
+    struct EditorState {
         let changes: [GridAddress: String]
         let formulaAddresses: Set<GridAddress>
         let insertions: [GridInsertOperation]
@@ -1034,16 +1195,20 @@ final class GridEditorModel: ObservableObject {
             return
         }
 
-        let entries = searchEntries()
         searchMatches = []
         searchMatchSet = []
         activeSearchIndex = -1
         isSearching = true
         revision += 1
-        // Debounce fast typing, then scan off the main thread so a large
-        // workbook never blocks cell editing or scrolling.
+        // Debounce fast typing BEFORE building search entries so typing in a
+        // large workbook never stalls the main thread on every keystroke.
         let work = DispatchWorkItem { [weak self] in
-            DispatchQueue.global(qos: .userInitiated).async {
+            guard let self, self.searchGeneration == generation, let snapshot = self.snapshot else { return }
+            let snapshotCells = snapshot.cells
+            let currentChanges = self.changes
+            let currentInsertions = self.insertions
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let entries = Self.buildSearchEntries(cells: snapshotCells, changes: currentChanges, insertions: currentInsertions)
                 let matches = Self.matchingSearchAddresses(query: query, in: entries)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.searchGeneration == generation else { return }
@@ -1063,8 +1228,255 @@ final class GridEditorModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
 
+    nonisolated private static func buildSearchEntries(
+        cells: [GridAddress: GridCell],
+        changes: [GridAddress: String],
+        insertions: [GridInsertOperation]
+    ) -> [GridSearchEntry] {
+        var displayCells: [GridAddress: (visible: String, input: String)] = [:]
+        displayCells.reserveCapacity(cells.count + changes.count)
+        for (sourceAddr, cell) in cells {
+            guard let displayAddr = insertions.isEmpty
+                ? sourceAddr
+                : GridWorkbookIO.addressAfterOperations(sourceAddr, operations: insertions) else { continue }
+            let input = cell.formula ? "=\(cell.formulaText ?? "")" : cell.text
+            displayCells[displayAddr] = (cell.text, input)
+        }
+        for (addr, value) in changes {
+            displayCells[addr] = (value, value)
+        }
+        var entries: [GridSearchEntry] = []
+        entries.reserveCapacity(displayCells.count)
+        for (addr, pair) in displayCells {
+            if pair.visible.isEmpty && pair.input.isEmpty { continue }
+            let searchable = pair.visible == pair.input ? pair.visible : "\(pair.visible)\n\(pair.input)"
+            entries.append(GridSearchEntry(address: addr, searchableText: searchable))
+        }
+        return entries
+    }
+
     func nextSearchMatch() { moveSearchMatch(by: 1) }
     func previousSearchMatch() { moveSearchMatch(by: -1) }
+
+    func jumpTo(_ address: GridAddress) {
+        let clamped = GridAddress(
+            row: max(0, min(rowCount - 1, address.row)),
+            column: max(0, min(columnCount - 1, address.column))
+        )
+        anchor = clamped
+        extent = clamped
+        axisSelection = nil
+        pendingRevealAddress = clamped
+        searchRequest += 1
+        selectionRevision += 1
+    }
+
+    private(set) var pendingRevealAddress: GridAddress?
+    func consumePendingRevealAddress() -> GridAddress? {
+        let addr = pendingRevealAddress ?? activeSearchAddress
+        pendingRevealAddress = nil
+        return addr
+    }
+
+    func replaceCurrentMatch() {
+        guard !isBusy, snapshot != nil else { return }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        let target = activeSearchAddress ?? searchMatches.first
+        guard let target else { message = "没有可替换的匹配单元格。"; isError = false; return }
+        let current = inputText(target)
+        let updated = current.replacingOccurrences(of: query, with: replaceText, options: [.caseInsensitive])
+        if updated != current {
+            edit([target: updated])
+            message = "已替换 \(target.reference)，可用 ⌘Z 撤销。"; isError = false
+        }
+        nextSearchMatch()
+    }
+
+    func replaceAllMatches() {
+        guard !isBusy, snapshot != nil else { return }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        guard !searchMatches.isEmpty else { message = "当前没有可替换的匹配项。"; isError = false; return }
+        var updates: [GridAddress: String] = [:]
+        for address in searchMatches {
+            let current = inputText(address)
+            let updated = current.replacingOccurrences(of: query, with: replaceText, options: [.caseInsensitive])
+            if updated != current { updates[address] = updated }
+        }
+        guard !updates.isEmpty else { message = "没有需要变更的内容。"; isError = false; return }
+        edit(updates)
+        message = "已批量替换 \(updates.count) 个单元格，可用 ⌘Z 撤销。"; isError = false
+    }
+
+    func lubanHeaderRowCount() -> Int {
+        guard snapshot != nil else { return 0 }
+        let limit = min(10, usedRowCount)
+        var lastHeaderRow = -1
+        for row in 0..<limit {
+            let firstCell = text(GridAddress(row: row, column: 0)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if firstCell.hasPrefix("##") {
+                lastHeaderRow = row
+            } else if lastHeaderRow >= 0 {
+                break
+            }
+        }
+        return lastHeaderRow + 1
+    }
+
+    func freezeLubanHeaders() {
+        let headers = lubanHeaderRowCount()
+        let rowsToFreeze = headers > 0 ? headers : min(1, max(0, rowCount - 1))
+        let colsToFreeze = min(headers > 0 ? 2 : 1, max(0, columnCount - 1))
+        frozenRows = min(rowsToFreeze, max(0, rowCount - 1))
+        frozenColumns = colsToFreeze
+        revision += 1
+        message = headers > 0
+            ? "已按 Luban 表头冻结前 \(frozenRows) 行、前 \(frozenColumns) 列。"
+            : "未检测到 ## 表头行，已默认冻结首行首列。"
+        isError = false
+    }
+
+    func runHealthCheck() {
+        guard snapshot != nil else { healthIssues = []; return }
+        var issues: [TableHealthIssue] = []
+        let maxIssues = 200
+        let headerCount = lubanHeaderRowCount()
+        var typeByColumn: [Int: String] = [:]
+        var varByColumn: [Int: String] = [:]
+        for row in 0..<headerCount {
+            let tag = text(GridAddress(row: row, column: 0)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if tag == "##var" || tag == "##" {
+                for col in 0..<usedColumnCount {
+                    let name = text(GridAddress(row: row, column: col)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !name.isEmpty { varByColumn[col] = name }
+                }
+            } else if tag == "##type" {
+                for col in 0..<usedColumnCount {
+                    let raw = text(GridAddress(row: row, column: col)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !raw.isEmpty { typeByColumn[col] = raw }
+                }
+            }
+        }
+        let keyColumn: Int = {
+            if let explicit = varByColumn.first(where: { $0.value.lowercased() == "id" || $0.value.lowercased() == "key" })?.key {
+                return explicit
+            }
+            return headerCount > 0 ? min(1, usedColumnCount - 1) : 0
+        }()
+        let formulaErrorTokens: Set<String> = ["#REF!", "#NAME?", "#VALUE!", "#DIV/0!", "#N/A", "#NUM!", "#NULL!"]
+        var seenKeys: [String: Int] = [:]
+        let dataStart = max(headerCount, headerCount == 0 && usedRowCount > 1 ? 1 : 0)
+
+        for row in dataStart..<usedRowCount {
+            if issues.count >= maxIssues { break }
+            let col0 = text(GridAddress(row: row, column: 0)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if col0.hasPrefix("#") { continue }
+            var rowHasContent = false
+            for col in 0..<usedColumnCount {
+                let addr = GridAddress(row: row, column: col)
+                let val = text(addr).trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.isEmpty { continue }
+                rowHasContent = true
+                if formulaErrorTokens.contains(val.uppercased()) {
+                    issues.append(TableHealthIssue(id: "err-\(addr.reference)", address: addr, kind: "公式错误", detail: "\(addr.reference) 计算结果为 \(val)"))
+                    if issues.count >= maxIssues { break }
+                }
+                if let expectedType = typeByColumn[col], !isFormula(addr) {
+                    let baseType = expectedType.split(separator: "#").first.map(String.init) ?? expectedType
+                    let invalid: Bool
+                    switch baseType {
+                    case "int", "long", "short", "byte": invalid = Int64(val) == nil
+                    case "float", "double": invalid = Double(val) == nil
+                    case "bool": invalid = !["true", "false", "0", "1"].contains(val.lowercased())
+                    default: invalid = false
+                    }
+                    if invalid {
+                        let colName = varByColumn[col] ?? GridAddress.columnName(col)
+                        issues.append(TableHealthIssue(id: "type-\(addr.reference)", address: addr, kind: "类型不匹配", detail: "\(addr.reference)（\(colName): \(baseType)）填入了「\(val)」"))
+                        if issues.count >= maxIssues { break }
+                    }
+                }
+            }
+            if rowHasContent, keyColumn < usedColumnCount {
+                let keyAddr = GridAddress(row: row, column: keyColumn)
+                let keyVal = text(keyAddr).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !keyVal.isEmpty {
+                    if let firstRow = seenKeys[keyVal] {
+                        issues.append(TableHealthIssue(id: "dup-\(keyAddr.reference)", address: keyAddr, kind: "重复主键", detail: "\(keyAddr.reference) 主键「\(keyVal)」与第 \(firstRow + 1) 行重复"))
+                    } else {
+                        seenKeys[keyVal] = row
+                    }
+                }
+            }
+        }
+        healthIssues = issues
+        showsHealthCheck = true
+        message = issues.isEmpty ? "表格体检通过：未发现重复主键、类型不匹配或公式错误。" : "表格体检发现 \(issues.count) 处待核查项。"
+        isError = false
+    }
+
+    func sortColumn(_ column: Int, ascending: Bool) {
+        guard !isBusy, snapshot != nil, column >= 0, column < usedColumnCount else { return }
+        let headerCount = lubanHeaderRowCount()
+        let startRow = headerCount > 0 ? headerCount : (usedRowCount > 1 ? 1 : 0)
+        guard startRow < usedRowCount else { return }
+        let colCount = usedColumnCount
+        var dataRows: [(originalRow: Int, key: String, values: [String])] = []
+        for row in startRow..<usedRowCount {
+            var values: [String] = []
+            values.reserveCapacity(colCount)
+            var nonEmpty = false
+            for c in 0..<colCount {
+                let val = inputText(GridAddress(row: row, column: c))
+                if !val.isEmpty { nonEmpty = true }
+                values.append(val)
+            }
+            if nonEmpty {
+                dataRows.append((row, values[column], values))
+            }
+        }
+        guard dataRows.count > 1 else { message = "可排序数据行不足。"; isError = false; return }
+        let sorted = dataRows.sorted { lhs, rhs in
+            if lhs.key.isEmpty != rhs.key.isEmpty { return !lhs.key.isEmpty }
+            if let a = Double(lhs.key), let b = Double(rhs.key), a != b {
+                return ascending ? a < b : a > b
+            }
+            let cmp = lhs.key.localizedStandardCompare(rhs.key)
+            if cmp == .orderedSame { return lhs.originalRow < rhs.originalRow }
+            return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+        }
+        var updates: [GridAddress: String] = [:]
+        var formulas: Set<GridAddress> = []
+        for (offset, item) in sorted.enumerated() {
+            let destRow = startRow + offset
+            for c in 0..<colCount {
+                let addr = GridAddress(row: destRow, column: c)
+                let newVal = item.values[c]
+                if inputText(addr) != newVal {
+                    updates[addr] = newVal
+                    if newVal.hasPrefix("=") { formulas.insert(addr) }
+                }
+            }
+        }
+        guard !updates.isEmpty else { message = "当前列已按\(ascending ? "升序" : "降序")排列。"; isError = false; return }
+        edit(updates, formulaAddresses: formulas)
+        message = "已按 \(GridAddress.columnName(column)) 列\(ascending ? "升序" : "降序")排序（跳过前 \(startRow) 行表头），可用 ⌘Z 撤销。"; isError = false
+    }
+
+    func columnQuickValues(for column: Int, limit: Int = 60) -> [(value: String, count: Int)] {
+        guard snapshot != nil, column >= 0, column < usedColumnCount else { return [] }
+        let startRow = max(lubanHeaderRowCount(), lubanHeaderRowCount() == 0 && usedRowCount > 1 ? 1 : 0)
+        var counts: [String: Int] = [:]
+        for row in startRow..<usedRowCount {
+            let value = text(GridAddress(row: row, column: column)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty { counts[value, default: 0] += 1 }
+        }
+        return counts
+            .sorted { $0.value == $1.value ? $0.key.localizedStandardCompare($1.key) == .orderedAscending : $0.value > $1.value }
+            .prefix(limit)
+            .map { ($0.key, $0.value) }
+    }
 
     private func moveSearchMatch(by offset: Int) {
         guard !searchMatches.isEmpty else { return }
@@ -1094,7 +1506,7 @@ final class GridEditorModel: ObservableObject {
         let sourceCount = usedColumnCount
         let baseline = max(12, Self.roundedUp(sourceCount + 2, toMultiple: 8))
         let required = Self.roundedUp(sourceCount, toMultiple: 8)
-        return min(256, max(baseline, required))
+        return min(Self.maxColumns, max(baseline, required))
     }
     private func sourceAddress(_ address: GridAddress) -> GridAddress? {
         GridWorkbookIO.addressBeforeOperations(address, operations: insertions)
@@ -1112,7 +1524,27 @@ final class GridEditorModel: ObservableObject {
     }
     func load(_ file: URL, sheetPath: String? = nil) {
         guard !isBusy else { return }
-        guard !hasPendingChanges else { message = "当前表有未保存修改，请先保存或撤销后切换。"; isError = true; return }
+        let isSameWorkbookSwitch: Bool = {
+            guard let current = snapshot,
+                  current.fileURL.standardizedFileURL == file.standardizedFileURL,
+                  let target = sheetPath, target != current.sheet.archivePath else { return false }
+            return true
+        }()
+        if isSameWorkbookSwitch, let current = snapshot {
+            if hasCurrentSheetChanges {
+                sheetDrafts[current.sheet.archivePath] = SheetPendingDraft(
+                    changes: changes,
+                    formulaAddresses: formulaAddresses,
+                    insertions: insertions,
+                    history: history,
+                    redoHistory: redoHistory
+                )
+            } else {
+                sheetDrafts.removeValue(forKey: current.sheet.archivePath)
+            }
+        } else {
+            guard !hasPendingChanges else { message = "当前表有未保存修改，请先保存或撤销后切换。"; isError = true; return }
+        }
         isBusy = true; message = nil; isError = false
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try GridWorkbookIO.read(file, sheetPath: sheetPath) }
@@ -1120,7 +1552,21 @@ final class GridEditorModel: ObservableObject {
                 self.isBusy = false
                 switch result {
                 case .success(let value):
-                    self.snapshot = value; self.insertions = []; self.history = []; self.redoHistory = []; self.formulaAddresses = []
+                    self.snapshot = value
+                    if isSameWorkbookSwitch, let restored = self.sheetDrafts.removeValue(forKey: value.sheet.archivePath) {
+                        self.changes = restored.changes
+                        self.formulaAddresses = restored.formulaAddresses
+                        self.insertions = restored.insertions
+                        self.history = restored.history
+                        self.redoHistory = restored.redoHistory
+                    } else {
+                        self.changes = [:]
+                        self.insertions = []
+                        self.history = []
+                        self.redoHistory = []
+                        self.formulaAddresses = []
+                        if !isSameWorkbookSwitch { self.sheetDrafts = [:] }
+                    }
                     self.lastFill = nil; self.fillPreviewTarget = nil
                     self.observedStamp = Self.stamp(value.fileURL)
                     self.anchor = GridAddress(row: 0, column: 0); self.extent = self.anchor; self.revision += 1
@@ -1134,7 +1580,7 @@ final class GridEditorModel: ObservableObject {
         axisSelection = nil
         lastFill = nil; fillPreviewTarget = nil
         let address = GridAddress(row: max(0, min(rowCount - 1, row)), column: max(0, min(columnCount - 1, column)))
-        if !extending { anchor = address }; extent = address; revision += 1
+        if !extending { anchor = address }; extent = address; selectionRevision += 1
     }
     func edit(_ updates: [GridAddress: String], formulaAddresses newFormulaAddresses: Set<GridAddress> = []) {
         guard !isBusy, snapshot != nil else { return }
@@ -1178,19 +1624,33 @@ final class GridEditorModel: ObservableObject {
         if value.rounded() == value { return String(format: "%.0f", locale: Locale(identifier: "en_US_POSIX"), value) }
         return String(format: "%.15g", locale: Locale(identifier: "en_US_POSIX"), value)
     }
-    private static func dateValue(_ value: String) -> (date: Date, format: String)? {
-        for format in ["yyyy-MM-dd", "yyyy/MM/dd", "MM/dd/yyyy", "dd/MM/yyyy"] {
+    private static let fillDateFormats = ["yyyy-MM-dd", "yyyy/MM/dd", "MM/dd/yyyy", "dd/MM/yyyy"]
+    private static let fillDateFormatters: [String: DateFormatter] = {
+        var map: [String: DateFormatter] = [:]
+        for format in fillDateFormats {
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.calendar = Calendar(identifier: .gregorian)
             formatter.timeZone = TimeZone(secondsFromGMT: 0)
             formatter.dateFormat = format
             formatter.isLenient = false
-            if let date = formatter.date(from: value) { return (date, format) }
+            map[format] = formatter
+        }
+        return map
+    }()
+    private static let formulaCellRefRegex = try! NSRegularExpression(
+        pattern: "(?<![A-Za-z0-9_])(\\$?)([A-Za-z]{1,3})(\\$?)([0-9]+)"
+    )
+    private static let textSequenceRegex = try! NSRegularExpression(pattern: "(?<![0-9])-?[0-9]+")
+
+    private static func dateValue(_ value: String) -> (date: Date, format: String)? {
+        for format in fillDateFormats {
+            if let date = fillDateFormatters[format]?.date(from: value) { return (date, format) }
         }
         return nil
     }
     private static func dateString(_ date: Date, format: String) -> String {
+        if let cached = fillDateFormatters[format] { return cached.string(from: date) }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
@@ -1199,8 +1659,7 @@ final class GridEditorModel: ObservableObject {
         return formatter.string(from: date)
     }
     private static func shiftedFormula(_ value: String, rowDelta: Int, columnDelta: Int) -> String {
-        guard let regex = try? NSRegularExpression(
-            pattern: "(?<![A-Za-z0-9_])(\\$?)([A-Za-z]{1,3})(\\$?)([0-9]+)") else { return value }
+        let regex = formulaCellRefRegex
         let nsValue = value as NSString
         let fullRange = NSRange(location: 0, length: nsValue.length)
         var result = value
@@ -1235,7 +1694,7 @@ final class GridEditorModel: ObservableObject {
 
     private static func textSequenceParts(_ value: String) -> [TextSequencePart] {
         guard !value.hasPrefix("=") else { return [] }
-        guard let regex = try? NSRegularExpression(pattern: "(?<![0-9])-?[0-9]+") else { return [] }
+        let regex = textSequenceRegex
         let nsValue = value as NSString
         let fullRange = NSRange(location: 0, length: nsValue.length)
         return regex.matches(in: value, range: fullRange).compactMap { match in
@@ -1453,9 +1912,9 @@ final class GridEditorModel: ObservableObject {
             message = error.localizedDescription; isError = true; return
         }
         let count = values.reduce(0) { $0 + $1.count }
-        guard count <= 50_000, columns.lowerBound + (values.map(\.count).max() ?? 0) <= 256,
+        guard count <= 50_000, columns.lowerBound + (values.map(\.count).max() ?? 0) <= Self.maxColumns,
               rows.lowerBound + values.count <= 1_048_576 else {
-            message = "单次最多粘贴 50,000 个单元格，内置视图支持前 256 列。"; isError = true; return
+            message = "单次最多粘贴 50,000 个单元格，内置视图支持前 \(Self.maxColumns) 列。"; isError = true; return
         }
         var updates: [GridAddress: String] = [:]
         for (r, row) in values.enumerated() { for (c, text) in row.enumerated() {
@@ -1490,18 +1949,56 @@ final class GridEditorModel: ObservableObject {
         guard !isBusy, let snapshot else { return }
         guard hasPendingChanges else { afterSave?(); return }
         let updates = changes, formulaUpdates = formulaAddresses, pendingInsertions = insertions
-        isBusy = true; message = "正在保存 \(updates.count) 个单元格及 \(pendingInsertions.count) 次结构调整…"; isError = false
+        let otherDrafts = sheetDrafts
+        let totalCells = updates.count + otherDrafts.values.reduce(0) { $0 + $1.changes.count }
+        let totalOps = pendingInsertions.count + otherDrafts.values.reduce(0) { $0 + $1.insertions.count }
+        let totalSheets = dirtySheetCount
+        isBusy = true
+        message = totalSheets > 1
+            ? "正在保存 \(totalSheets) 张工作表（共 \(totalCells) 个单元格及 \(totalOps) 次结构调整）…"
+            : "正在保存 \(updates.count) 个单元格及 \(pendingInsertions.count) 次结构调整…"
+        isError = false
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try GridWorkbookIO.save(snapshot, changes: updates, formulaAddresses: formulaUpdates, insertions: pendingInsertions) }
+            let result = Result<GridSnapshot, Error> {
+                try ProjectWriteLock.withLock(for: snapshot.fileURL) {
+                    var currentSnapshot = snapshot
+                    if !updates.isEmpty || !pendingInsertions.isEmpty {
+                        currentSnapshot = try GridWorkbookIO.save(
+                            currentSnapshot,
+                            changes: updates,
+                            formulaAddresses: formulaUpdates,
+                            insertions: pendingInsertions
+                        )
+                    }
+                    if !otherDrafts.isEmpty {
+                        for (archivePath, draft) in otherDrafts.sorted(by: { $0.key < $1.key }) {
+                            guard !draft.changes.isEmpty || !draft.insertions.isEmpty else { continue }
+                            let targetSnap = try GridWorkbookIO.read(snapshot.fileURL, sheetPath: archivePath)
+                            _ = try GridWorkbookIO.save(
+                                targetSnap,
+                                changes: draft.changes,
+                                formulaAddresses: draft.formulaAddresses,
+                                insertions: draft.insertions
+                            )
+                        }
+                        currentSnapshot = try GridWorkbookIO.read(snapshot.fileURL, sheetPath: snapshot.sheet.archivePath)
+                    }
+                    return currentSnapshot
+                }
+            }
             DispatchQueue.main.async {
                 self.isBusy = false
                 switch result {
                 case .success(let saved):
-                    self.snapshot = saved; self.changes = [:]; self.insertions = []; self.history = []; self.redoHistory = []; self.formulaAddresses = []
+                    self.snapshot = saved; self.changes = [:]; self.insertions = []; self.sheetDrafts = [:]
+                    self.history = []; self.redoHistory = []; self.formulaAddresses = []
                     self.lastFill = nil; self.fillPreviewTarget = nil; self.revision += 1
                     self.observedStamp = Self.stamp(saved.fileURL)
                     self.refreshSearch()
-                    self.message = "已保存 \(updates.count) 个单元格及 \(pendingInsertions.count) 次结构调整"; afterSave?()
+                    self.message = totalSheets > 1
+                        ? "已保存 \(totalSheets) 张工作表（\(totalCells) 个单元格及 \(totalOps) 次结构调整）"
+                        : "已保存 \(updates.count) 个单元格及 \(pendingInsertions.count) 次结构调整"
+                    afterSave?()
                 case .failure(let error): self.message = error.localizedDescription; self.isError = true
                 }
             }
@@ -2421,6 +2918,8 @@ final class FrozenGridView: NSView {
     var signature = ""
     var syncing = false
     var lastRevision = -1
+    var lastSelectionRevision = -1
+    private var lastSelectedRows: ClosedRange<Int>?
     private var lastSearchRequest = -1
     private var scrollRestoreGeneration = 0
     var fillOptionsButton: NSButton?
@@ -2519,7 +3018,7 @@ final class FrozenGridView: NSView {
     }
 
     private func revealActiveSearchMatchNow() {
-        guard let address = model.activeSearchAddress else { return }
+        guard let address = model.pendingRevealAddress ?? model.activeSearchAddress else { return }
         guard let region = regions.first(where: {
             $0.range.contains(address.row) &&
             $0.table.tableColumns.contains { $0.identifier.rawValue == String(address.column) }
@@ -2537,7 +3036,7 @@ final class FrozenGridView: NSView {
     private func revealActiveSearchMatchIfNeeded() {
         guard model.searchRequest != lastSearchRequest else { return }
         lastSearchRequest = model.searchRequest
-        guard model.activeSearchAddress != nil else { return }
+        guard model.pendingRevealAddress != nil || model.activeSearchAddress != nil else { return }
         revealActiveSearchMatchNow()
         // Scroll restoration runs on the next main-loop turn when a search
         // result updates the grid. Reveal once more after that restoration so
@@ -2545,6 +3044,7 @@ final class FrozenGridView: NSView {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.lastSearchRequest == self.model.searchRequest else { return }
             self.revealActiveSearchMatchNow()
+            _ = self.model.consumePendingRevealAddress()
         }
     }
 
@@ -2606,8 +3106,11 @@ final class FrozenGridView: NSView {
             lastRevision = -1
             needsLayout = true
         }
-        if lastRevision != model.revision {
+        let fullReloadNeeded = lastRevision != model.revision
+        if fullReloadNeeded {
             lastRevision = model.revision
+            lastSelectionRevision = model.selectionRevision
+            lastSelectedRows = model.rows
             regions.forEach {
                 // Scale the table's actual geometry instead of magnifying the
                 // scroll document. Header and body then share one coordinate
@@ -2638,13 +3141,42 @@ final class FrozenGridView: NSView {
                 if let target { window?.makeFirstResponder(target) }
             }
             needsLayout = true
+            updateFillOptionsButton()
+            restoreScrollPositions(
+                previousOrigins,
+                previousRegionCount: previousRegionCount,
+                previousSignature: previousSignature,
+                revision: revisionToRestore)
+        } else if lastSelectionRevision != model.selectionRevision {
+            let oldRows = lastSelectedRows
+            let newRows = model.rows
+            lastSelectionRevision = model.selectionRevision
+            lastSelectedRows = newRows
+            for region in regions {
+                let visible = region.table.rows(in: region.table.visibleRect)
+                if visible.length > 0 {
+                    let visibleGlobalStart = region.table.rowOffset + visible.location
+                    let visibleGlobalEnd = visibleGlobalStart + visible.length - 1
+                    var dirtyLocalRows = IndexSet()
+                    func collect(_ range: ClosedRange<Int>?) {
+                        guard let range else { return }
+                        let lo = max(range.lowerBound, visibleGlobalStart)
+                        let hi = min(range.upperBound, visibleGlobalEnd)
+                        if lo <= hi {
+                            dirtyLocalRows.insert(integersIn: (lo - region.table.rowOffset)...(hi - region.table.rowOffset))
+                        }
+                    }
+                    collect(oldRows)
+                    collect(newRows)
+                    if !dirtyLocalRows.isEmpty {
+                        let cols = IndexSet(integersIn: 0..<region.table.numberOfColumns)
+                        region.table.reloadData(forRowIndexes: dirtyLocalRows, columnIndexes: cols)
+                    }
+                }
+                region.table.headerView?.needsDisplay = true
+            }
+            updateFillOptionsButton()
         }
-        updateFillOptionsButton()
-        restoreScrollPositions(
-            previousOrigins,
-            previousRegionCount: previousRegionCount,
-            previousSignature: previousSignature,
-            revision: revisionToRestore)
         revealActiveSearchMatchIfNeeded()
     }
 
@@ -2930,6 +3462,10 @@ struct GridEditorPane: View {
     let title: String
     let exportAction: (() -> Void)?
     let showsSelectionBorder: Bool
+    @State private var formulaBarDraft = ""
+    @State private var formulaBarAnchor = GridAddress(row: 0, column: 0)
+    @FocusState private var formulaBarFocused: Bool
+    @State private var showsColumnFilterPopover = false
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -2966,11 +3502,17 @@ struct GridEditorPane: View {
                     }.buttonStyle(.plain)
                         .disabled(model.searchMatches.isEmpty || model.isSearching)
                         .help("下一个匹配")
+                    Button { model.showsReplaceBar.toggle() } label: {
+                        Image(systemName: "arrow.2.squarepath")
+                            .foregroundStyle(model.showsReplaceBar ? Color.accentColor : Color.secondary)
+                    }.buttonStyle(.plain)
+                        .keyboardShortcut("h", modifiers: .command)
+                        .help("查找与替换 (⌘H)")
                 }
-                .padding(.horizontal, 8).frame(width: 290, height: 27)
+                .padding(.horizontal, 8).frame(width: 310, height: 27)
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
                 Button { model.undo() } label: { Image(systemName: "arrow.uturn.backward") }.disabled(!model.canUndo || model.isBusy).help("撤销 ⌘Z")
-                Button("保存\(model.hasPendingChanges ? "（待保存）" : "")") { commit(); model.save() }
+                Button("保存\(model.hasPendingChanges ? (model.dirtySheetCount > 1 ? "（\(model.dirtySheetCount)表待存）" : "（待保存）") : "")") { commit(); model.save() }
                     .buttonStyle(.borderedProminent).disabled(!model.hasPendingChanges || model.isBusy)
                 Menu {
                     Button("保存并导表") { commit(); model.save(afterSave: exportAction) }.disabled(exportAction == nil)
@@ -2979,29 +3521,56 @@ struct GridEditorPane: View {
                     Button("在 Finder 中显示") { if let s = model.snapshot { NSWorkspace.shared.activateFileViewerSelecting([s.fileURL]) } }
                 } label: { Image(systemName: "ellipsis") }.disabled(model.isBusy || model.snapshot == nil)
             }.padding(12)
+            if model.showsReplaceBar, model.snapshot != nil {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.2.squarepath").foregroundStyle(.secondary)
+                    TextField("替换为…", text: $model.replaceText)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { model.replaceCurrentMatch() }
+                    Button("替换当前") { commit(); model.replaceCurrentMatch() }
+                        .disabled(model.searchMatches.isEmpty || model.isBusy || model.isSearching)
+                    Button("全部替换") { commit(); model.replaceAllMatches() }
+                        .disabled(model.searchMatches.isEmpty || model.isBusy || model.isSearching)
+                    Button { model.showsReplaceBar = false } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+                .controlSize(.small)
+                .padding(.horizontal, 12).padding(.bottom, 8)
+            }
             if let snapshot = model.snapshot {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(snapshot.sheets) { sheet in
-                            Button(sheet.name) { model.load(snapshot.fileURL, sheetPath: sheet.archivePath) }
+                            let dirty = model.hasDraft(forSheet: sheet.archivePath)
+                            Button("\(sheet.name)\(dirty ? " ●" : "")") {
+                                commitFormulaBar()
+                                model.load(snapshot.fileURL, sheetPath: sheet.archivePath)
+                            }
                                 .buttonStyle(.bordered).tint(sheet == snapshot.sheet ? .accentColor : .secondary)
-                                .disabled(model.isBusy || model.hasPendingChanges)
+                                .disabled(model.isBusy)
                         }
                     }.padding(.horizontal, 12).padding(.bottom, 8)
                 }
                 HStack(spacing: 8) {
                     Text(model.selectionLabel).font(.caption.monospaced()).frame(minWidth: 72)
-                    TextField("单元格内容或公式", text: Binding(get: { model.inputText(model.anchor) }, set: { model.edit([model.anchor: $0]) }))
-                        .textFieldStyle(.roundedBorder).onSubmit { commit() }
-                        .help("选中公式单元格时显示完整公式；修改公式请保留开头的 =")
+                    TextField("单元格内容或公式", text: $formulaBarDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($formulaBarFocused)
+                        .onSubmit { commitFormulaBar(); commit() }
+                        .onChange(of: formulaBarFocused) { _, focused in
+                            if !focused { commitFormulaBar() }
+                        }
+                        .help("选中公式单元格时显示完整公式；回车或失焦后提交（支持整句单次撤销）")
                         .disabled(model.isBusy)
-                    Button { commit() } label: { Image(systemName: "checkmark") }.help("应用到选中的起始单元格")
-                    Button { commit(); model.showingFullContent = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                    Button { commitFormulaBar(); commit() } label: { Image(systemName: "checkmark") }.help("应用到选中的起始单元格")
+                    Button { commitFormulaBar(); commit(); model.showingFullContent = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
                         .help("展开查看当前单元格的完整内容")
                 }.padding(.horizontal, 12).padding(.bottom, 8)
                 Divider()
                 HStack {
                     Menu {
+                        Button("一键冻结 Luban 表头（##）") { commit(); model.freezeLubanHeaders() }
+                        Divider()
                         Button("指定冻结行、列…") { commit(); model.configureFreeze() }
                         Button("冻结到当前单元格（含当前行列）") {
                             commit()
@@ -3016,6 +3585,77 @@ struct GridEditorPane: View {
                         Button("选中当前整列") { model.selectColumns(model.anchor.column, extending: false) }
                         Button("复制当前整行") { model.selectRows(model.anchor.row, extending: false); model.copy() }
                         Button("复制当前整列") { model.selectColumns(model.anchor.column, extending: false); model.copy() }
+                    }
+                    Menu("排序与筛选") {
+                        Button("按 \(GridAddress.columnName(model.anchor.column)) 列升序排序（跳过表头）") {
+                            commit(); model.sortColumn(model.anchor.column, ascending: true)
+                        }
+                        Button("按 \(GridAddress.columnName(model.anchor.column)) 列降序排序（跳过表头）") {
+                            commit(); model.sortColumn(model.anchor.column, ascending: false)
+                        }
+                        Divider()
+                        Button("查看 \(GridAddress.columnName(model.anchor.column)) 列高频值筛选…") {
+                            commit(); showsColumnFilterPopover = true
+                        }
+                    }
+                    .popover(isPresented: $showsColumnFilterPopover) {
+                        let col = model.anchor.column
+                        let values = model.columnQuickValues(for: col)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("\(GridAddress.columnName(col)) 列值分布（点击定位）").font(.headline)
+                            if values.isEmpty {
+                                Text("当前列暂无有效数据。").foregroundStyle(.secondary).font(.caption)
+                            } else {
+                                List(values, id: \.value) { item in
+                                    Button {
+                                        model.searchText = item.value
+                                        showsColumnFilterPopover = false
+                                    } label: {
+                                        HStack {
+                                            Text(item.value).lineLimit(1)
+                                            Spacer()
+                                            Text("\(item.count) 行").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                        }
+                                    }.buttonStyle(.plain)
+                                }.frame(width: 280, height: 260)
+                            }
+                        }.padding(14)
+                    }
+                    Button {
+                        commit(); model.runHealthCheck()
+                    } label: {
+                        Label("表格体检", systemImage: "checkmark.shield")
+                    }
+                    .help("检查重复主键 ID、Luban ##type 类型不匹配和公式错误")
+                    .popover(isPresented: $model.showsHealthCheck) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("表格体检（\(model.healthIssues.count)）").font(.headline)
+                                Spacer()
+                                Button("重新检查") { model.runHealthCheck() }.controlSize(.small)
+                            }
+                            if model.healthIssues.isEmpty {
+                                Label("未发现重复主键、类型冲突或公式错误", systemImage: "checkmark.circle.fill")
+                                    .foregroundStyle(.green).padding(.vertical, 12)
+                            } else {
+                                List(model.healthIssues) { issue in
+                                    Button {
+                                        model.jumpTo(issue.address)
+                                        model.showsHealthCheck = false
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack {
+                                                Text(issue.kind).font(.caption.weight(.semibold))
+                                                    .foregroundStyle(issue.kind == "重复主键" ? .red : .orange)
+                                                Spacer()
+                                                Text(issue.address.reference).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                            }
+                                            Text(issue.detail).font(.caption).lineLimit(2)
+                                        }
+                                    }.buttonStyle(.plain)
+                                }.frame(width: 360, height: 280)
+                            }
+                        }.padding(14)
                     }
                     Menu("自适应") {
                         Button("智能适配行高与列宽") { commit(); model.fitColumns(); model.adaptiveRows = true }
@@ -3078,9 +3718,30 @@ struct GridEditorPane: View {
                     .allowsHitTesting(false)
             }
         }
+        .onAppear { syncFormulaBar() }
+        .onChange(of: model.anchor) { _, _ in
+            if formulaBarFocused { commitFormulaBar() }
+            syncFormulaBar()
+        }
+        .onChange(of: model.revision) { _, _ in
+            if !formulaBarFocused { syncFormulaBar() }
+        }
+        .onChange(of: model.selectionRevision) { _, _ in
+            if !formulaBarFocused { syncFormulaBar() }
+        }
         .onChange(of: model.searchText) { _, _ in model.refreshSearch() }
     }
+    private func syncFormulaBar() {
+        formulaBarAnchor = model.anchor
+        formulaBarDraft = model.inputText(model.anchor)
+    }
+    private func commitFormulaBar() {
+        if model.inputText(formulaBarAnchor) != formulaBarDraft {
+            model.edit([formulaBarAnchor: formulaBarDraft])
+        }
+    }
     private func commit() {
+        commitFormulaBar()
         NSApp.keyWindow?.makeFirstResponder(nil)
     }
 }

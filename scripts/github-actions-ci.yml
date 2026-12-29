@@ -1,0 +1,23 @@
+name: Build and Smoke Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  macos-build-and-test:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build macOS App Bundle
+        run: ./build-app.sh
+
+      - name: Verify Code Signature
+        run: codesign --verify --deep --strict "dist/表格工具.app"
+
+      - name: Run Unified Smoke Test Suite
+        run: chmod +x scripts/test-all.sh && ./scripts/test-all.sh
