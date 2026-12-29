@@ -709,11 +709,12 @@ struct TranslationSettingsView: View {
     @StateObject private var model = TranslationSettingsViewModel()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("翻译设置").font(.title2.weight(.semibold))
-            Text("本工具使用独立的 API Key。请每位使用者在这里填写自己的 Key；API URL、Model 和 Key 都会保存在本工具的本机设置中。工具不会读取或复用 TCST 多语言工具的 API Key。")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 16) {
+            GlassSheetHeader(
+                title: "翻译设置",
+                subtitle: "本工具使用独立的 API Key，URL、Model 和 Key 均保存在本机设置中，不与外部工具共享。",
+                symbol: "character.bubble.fill"
+            )
 
             Form {
                 TextField("API URL", text: $model.endpoint)
@@ -721,8 +722,14 @@ struct TranslationSettingsView: View {
                 TextField("Model", text: $model.modelName)
             }
             .formStyle(.grouped)
-            Label(model.keyStatus, systemImage: model.keyStatus.hasPrefix("API Key 已") ? "key.fill" : "key.slash")
-                .foregroundStyle(model.keyStatus.hasPrefix("API Key 已") ? .green : .secondary)
+
+            HStack(spacing: 8) {
+                Image(systemName: model.keyStatus.hasPrefix("API Key 已") ? "key.fill" : "key.slash")
+                    .foregroundStyle(model.keyStatus.hasPrefix("API Key 已") ? .green : .secondary)
+                Text(model.keyStatus).font(.callout)
+                Spacer()
+            }
+            .dectGroupedCard(cornerRadius: 10, padding: 10)
 
             if let message = model.message {
                 Label(message, systemImage: "checkmark.circle.fill")
@@ -733,12 +740,16 @@ struct TranslationSettingsView: View {
                     .foregroundStyle(.red)
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Button("关闭") { dismiss() }
+                    .dectGlassButton(prominent: false)
+                    .keyboardShortcut(.cancelAction)
                 Button("恢复默认 (gemini-helium)") { model.resetToDefault() }
+                    .dectGlassButton(prominent: false)
                     .disabled(model.isTesting)
                 Spacer()
                 Button(model.isTesting ? "检测中…" : "检测连接") { model.testConnection() }
+                    .dectGlassButton(prominent: false)
                     .disabled(model.isTesting)
                 Button("保存") {
                     if model.saveForUI() {
@@ -746,12 +757,13 @@ struct TranslationSettingsView: View {
                         dismiss()
                     }
                 }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.isTesting)
+                .dectGlassButton(prominent: true)
+                .keyboardShortcut(.defaultAction)
+                .disabled(model.isTesting)
             }
         }
         .padding(24)
-        .frame(width: 580)
+        .frame(width: 590)
     }
 
 }
@@ -766,13 +778,14 @@ struct LanguageBrowserView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
+            Divider().opacity(0.5)
             HStack(spacing: 0) {
                 entryList
-                Divider()
+                Divider().opacity(0.5)
                 entryDetail
             }
         }
+        .dectContentSurface(cornerRadius: 12)
         .task { model.ensureProject(available: projects, preferredProjectID: preferredProjectID, reloadCurrent: true) }
         .onChange(of: projects) { _, newProjects in
             model.ensureProject(available: newProjects, preferredProjectID: preferredProjectID)
@@ -798,144 +811,172 @@ struct LanguageBrowserView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Image(systemName: "character.book.closed")
-                    .font(.system(size: 27, weight: .medium))
-                    .foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("多语言").font(.title2.weight(.semibold))
-                    Text("翻译、手工修改会直接写入工程自己的 \(model.selectedWorkbookKind.fileName)")
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.14))
+                    Image(systemName: "character.book.closed.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.tint)
+                }
+                .frame(width: 32, height: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("多语言").font(.system(size: 15, weight: .semibold))
+                    Text("翻译、手工修改会直接写入工程的 \(model.selectedWorkbookKind.fileName)")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .help(model.workbook?.fileURL.path ?? model.selectedWorkbookKind.fileName)
                 }
+                if model.availableWorkbookKinds.contains(.framework) {
+                    Picker("语言表", selection: Binding(
+                        get: { model.selectedWorkbookKind },
+                        set: { kind in
+                            if let project = selectedLanguageProject { model.selectWorkbook(kind, in: project) }
+                        }
+                    )) {
+                        ForEach(model.availableWorkbookKinds) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 240)
+                    .disabled(model.isBusy)
+                }
                 Spacer()
-                Button { model.showsTranslationSettings = true } label: {
-                    Label("翻译设置", systemImage: "gearshape")
-                }
-                Button { model.reload(available: projects) } label: {
-                    Label("重新读取", systemImage: "arrow.clockwise")
-                }
-                .disabled(projects.isEmpty || model.isBusy)
-            }
-
-            if model.availableWorkbookKinds.contains(.framework) {
-                Picker("语言表", selection: Binding(
-                    get: { model.selectedWorkbookKind },
-                    set: { kind in
-                        if let project = selectedLanguageProject { model.selectWorkbook(kind, in: project) }
-                    }
-                )) {
-                    ForEach(model.availableWorkbookKinds) { kind in
-                        Text(kind.displayName).tag(kind)
+                DECTGlassContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Button { model.showsTranslationSettings = true } label: {
+                            Label("翻译设置", systemImage: "gearshape")
+                        }
+                        .dectGlassButton(prominent: false)
+                        .controlSize(.small)
+                        Button { model.reload(available: projects) } label: {
+                            Label("重新读取", systemImage: "arrow.clockwise")
+                        }
+                        .dectGlassButton(prominent: false)
+                        .controlSize(.small)
+                        .disabled(projects.isEmpty || model.isBusy)
                     }
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 300)
-                .disabled(model.isBusy)
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 9) {
-                    Button {
-                        model.translateAllMissing()
-                    } label: {
-                        Label(
-                            model.isTranslating ? "正在翻译…" : "翻译全部缺失（\(model.missingTranslationCellCount)）",
-                            systemImage: "character.bubble"
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.isBusy || model.missingTranslationCellCount == 0)
-
-                    if !model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.entryFilter != .all {
+                DECTGlassContainer(spacing: 7) {
+                    HStack(spacing: 7) {
                         Button {
-                            model.translateFilteredMissing()
+                            model.translateAllMissing()
                         } label: {
-                            Label("仅翻当前筛选（\(model.filteredEntries.count)）", systemImage: "line.3.horizontal.decrease.circle")
+                            Label(
+                                model.isTranslating ? "正在翻译…" : "翻译全部缺失（\(model.missingTranslationCellCount)）",
+                                systemImage: "character.bubble"
+                            )
                         }
-                        .disabled(model.isBusy || model.filteredEntries.isEmpty)
-                    }
+                        .dectGlassButton(prominent: true)
+                        .disabled(model.isBusy || model.missingTranslationCellCount == 0)
 
-                    if !model.failedTranslationRowIndices.isEmpty {
+                        if !model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.entryFilter != .all {
+                            Button {
+                                model.translateFilteredMissing()
+                            } label: {
+                                Label("仅翻当前筛选（\(model.filteredEntries.count)）", systemImage: "line.3.horizontal.decrease.circle")
+                            }
+                            .dectGlassButton(prominent: false)
+                            .disabled(model.isBusy || model.filteredEntries.isEmpty)
+                        }
+
+                        if !model.failedTranslationRowIndices.isEmpty {
+                            Button {
+                                model.retryFailedTranslations()
+                            } label: {
+                                Label("重试失败项（\(model.failedTranslationRowIndices.count)）", systemImage: "arrow.clockwise.circle")
+                            }
+                            .dectGlassButton(prominent: false, tint: .orange)
+                            .disabled(model.isBusy)
+                        }
+
                         Button {
-                            model.retryFailedTranslations()
+                            guard let project = selectedLanguageProject else { return }
+                            let kind = model.selectedWorkbookKind.exportKind
+                            model.translateAllMissing(thenExportProject: project, exportAction: { exportAction($0, kind) })
                         } label: {
-                            Label("重试失败项（\(model.failedTranslationRowIndices.count)）", systemImage: "arrow.clockwise.circle")
+                            Label("翻译缺失并导表", systemImage: "play.fill")
                         }
-                        .tint(.orange)
-                        .disabled(model.isBusy)
-                    }
+                        .dectGlassButton(prominent: false)
+                        .disabled(model.isBusy || model.missingTranslationCellCount == 0 || !canExportSelectedWorkbook)
+                        .help(selectedExportHelp)
 
-                    Button {
-                        guard let project = selectedLanguageProject else { return }
-                        let kind = model.selectedWorkbookKind.exportKind
-                        model.translateAllMissing(thenExportProject: project, exportAction: { exportAction($0, kind) })
-                    } label: {
-                        Label("翻译缺失并导表", systemImage: "play.fill")
-                    }
-                    .disabled(model.isBusy || model.missingTranslationCellCount == 0 || !canExportSelectedWorkbook)
-                    .help(selectedExportHelp)
+                        Divider().frame(height: 18).opacity(0.45)
 
-                    Divider().frame(height: 24)
-
-                    Button("保存全部（\(model.pendingChangeCount)）") {
-                        model.savePendingChanges()
-                    }
-                    .disabled(model.isBusy || model.pendingChangeCount == 0)
-                    .help("保存当前选中语言表的全部修改")
-
-                    Button("保存并导表") {
-                        guard let project = selectedLanguageProject else { return }
-                        let kind = model.selectedWorkbookKind.exportKind
-                        model.savePendingChanges { exportAction(project, kind) }
-                    }
-                    .disabled(model.isBusy || !canExportSelectedWorkbook)
-                    .help(selectedExportHelp)
-
-                    Divider().frame(height: 24)
-
-                    Button {
-                        model.checkTranslationConsistency()
-                    } label: {
-                        Label(
-                            model.isCheckingConsistency ? "正在检查…" : "检查翻译一致性",
-                            systemImage: "checkmark.text.page"
-                        )
-                    }
-                    .disabled(model.isBusy || model.consistencyEligibleEntryCount == 0)
-
-                    if model.consistencyCheckedEntryCount > 0 {
-                        Button("查看结果（\(model.consistencyIssues.count)）") {
-                            model.showsConsistencyResults = true
+                        Button("保存全部（\(model.pendingChangeCount)）") {
+                            model.savePendingChanges()
                         }
-                        .disabled(model.isBusy)
+                        .dectGlassButton(prominent: model.pendingChangeCount > 0, tint: model.pendingChangeCount > 0 ? .orange : nil)
+                        .disabled(model.isBusy || model.pendingChangeCount == 0)
+                        .help("保存当前选中语言表的全部修改")
+
+                        Button("保存并导表") {
+                            guard let project = selectedLanguageProject else { return }
+                            let kind = model.selectedWorkbookKind.exportKind
+                            model.savePendingChanges { exportAction(project, kind) }
+                        }
+                        .dectGlassButton(prominent: false)
+                        .disabled(model.isBusy || !canExportSelectedWorkbook)
+                        .help(selectedExportHelp)
+
+                        Divider().frame(height: 18).opacity(0.45)
+
+                        Button {
+                            model.checkTranslationConsistency()
+                        } label: {
+                            Label(
+                                model.isCheckingConsistency ? "正在检查…" : "检查翻译一致性",
+                                systemImage: "checkmark.text.page"
+                            )
+                        }
+                        .dectGlassButton(prominent: false)
+                        .disabled(model.isBusy || model.consistencyEligibleEntryCount == 0)
+
+                        if model.consistencyCheckedEntryCount > 0 {
+                            Button("查看结果（\(model.consistencyIssues.count)）") {
+                                model.showsConsistencyResults = true
+                            }
+                            .dectGlassButton(prominent: false, tint: model.consistencyIssues.isEmpty ? .green : .orange)
+                            .disabled(model.isBusy)
+                        }
                     }
+                    .controlSize(.small)
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
             }
+            .dectSoftScrollEdges(.horizontal)
 
             if let actionMessage = model.actionMessage {
                 Label(actionMessage, systemImage: model.isCheckingConsistency || model.isTranslating || model.isSaving ? "clock" : "checkmark.circle.fill")
-                    .font(.subheadline)
+                    .font(.system(size: 12))
                     .foregroundStyle(model.isCheckingConsistency || model.isTranslating || model.isSaving ? Color.secondary : Color.green)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if model.isTranslating || model.isCheckingConsistency {
-                HStack {
+                HStack(spacing: 8) {
                     ProgressView(value: model.operationProgress).frame(maxWidth: .infinity)
-                    Text("\(Int(model.operationProgress * 100))%").font(.caption.monospacedDigit())
-                    Button("停止") { model.stopOperation() }.controlSize(.small)
+                    GlassStatusPill(text: "\(Int(model.operationProgress * 100))%", color: .accentColor)
+                    Button("停止") { model.stopOperation() }
+                        .dectGlassButton(prominent: false, tint: .red)
+                        .controlSize(.small)
                 }
             }
             if let errorMessage = model.errorMessage, !model.isLoading {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                    .font(.subheadline)
+                    .font(.system(size: 12))
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(20)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.bar)
     }
 
     private var selectedLanguageProject: ExportProject? {
@@ -957,35 +998,35 @@ struct LanguageBrowserView: View {
     private var entryList: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("词条").font(.headline)
+                Text("词条").font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Text("\(model.filteredEntries.count)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                GlassStatusPill(text: "\(model.filteredEntries.count)")
             }
-            .padding([.horizontal, .top], 16)
+            .padding([.horizontal, .top], 12)
             .padding(.bottom, 8)
 
             Picker("筛选词条", selection: $model.entryFilter) {
                 ForEach(TranslationEntryFilter.allCases, id: \.self) { filter in Text(filter.rawValue).tag(filter) }
             }.pickerStyle(.segmented).padding(.horizontal, 12).padding(.bottom, 8)
-            HStack {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索 key 或译文", text: $model.searchText).textFieldStyle(.plain)
-            }.padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 7)).padding(.horizontal, 12).padding(.bottom, 8)
+            GlassSearchField(placeholder: "搜索 key 或译文", text: $model.searchText)
+                .padding(.horizontal, 12).padding(.bottom, 8)
+            Divider().opacity(0.45)
             List(selection: $model.selectedEntryID) {
                 ForEach(model.filteredEntries) { entry in
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.key).font(.body.weight(.medium))
+                        Text(entry.key).font(.system(size: 12.5, weight: .medium))
                         Text(previewText(for: entry))
-                            .font(.caption)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 3)
                     .tag(entry.id)
                 }
             }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .dectSoftScrollEdges(.vertical)
             .overlay {
                 if model.isLoading {
                     ProgressView("正在读取语言表…")
@@ -1003,48 +1044,63 @@ struct LanguageBrowserView: View {
                 }
             }
         }
-        .frame(minWidth: 300, idealWidth: 340, maxWidth: 400, maxHeight: .infinity)
+        .background {
+            MacOSVibrantBackdrop(material: .sidebar, blendingMode: .withinWindow)
+        }
+        .frame(minWidth: 290, idealWidth: 330, maxWidth: 390, maxHeight: .infinity)
     }
 
     private var entryDetail: some View {
         Group {
             if let workbook = model.workbook, let entry = model.selectedEntry {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(entry.key).font(.title2.weight(.semibold))
-                            Text("Excel 第 \(entry.rowIndex) 行 · \(workbook.sheetName)")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Text(entry.key)
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .textSelection(.enabled)
+                                Spacer()
+                                GlassStatusPill(text: "第 \(entry.rowIndex) 行 · \(workbook.sheetName)", color: .accentColor)
+                            }
                             Text(workbook.fileURL.path)
-                                .font(.caption.monospaced())
+                                .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }
-                        Text("可直接编辑任意语言；修改后使用上方“保存全部”或“保存并导表”。批量翻译和一致性检查也在上方执行。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Divider()
-                        LazyVStack(alignment: .leading, spacing: 14) {
+                        .dectGroupedCard(cornerRadius: 12, padding: 14)
+
+                        LazyVStack(alignment: .leading, spacing: 12) {
                             ForEach(workbook.languageColumns) { language in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(language.displayName).font(.headline)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(language.displayName).font(.system(size: 13, weight: .semibold))
+                                        Spacer()
+                                        Text(language.code)
+                                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(.quaternary.opacity(0.65), in: Capsule())
+                                    }
                                     TextEditor(text: model.translationBinding(for: entry, languageCode: language.code))
-                                        .font(.body)
-                                        .frame(minHeight: 58)
+                                        .font(.system(size: 13))
+                                        .frame(minHeight: 56)
+                                        .padding(4)
+                                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                         .overlay {
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
                                         }
                                         .disabled(model.isBusy)
                                 }
-                                if language.id != workbook.languageColumns.last?.id { Divider() }
+                                .dectGroupedCard(cornerRadius: 11, padding: 12)
                             }
                         }
                     }
-                    .padding(24)
+                    .padding(20)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .dectSoftScrollEdges(.vertical)
             } else if !model.isLoading && model.errorMessage == nil {
                 ContentUnavailableView(
                     "选择一个词条",
@@ -1076,17 +1132,19 @@ struct TranslationConsistencyResultsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("翻译一致性检查").font(.title2.weight(.semibold))
-                    Text(issues.isEmpty
-                        ? "已检查 \(checkedEntryCount) 条词条，AI 未发现明确的翻译偏差。"
-                        : "已检查 \(checkedEntryCount) 条词条，以下 \(issues.count) 项建议人工确认。")
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("关闭") { dismiss() }
-            }
+            GlassSheetHeader(
+                title: "翻译一致性检查",
+                subtitle: issues.isEmpty
+                    ? "已检查 \(checkedEntryCount) 条词条，AI 未发现明确的翻译偏差。"
+                    : "已检查 \(checkedEntryCount) 条词条，以下 \(issues.count) 项建议人工确认。",
+                symbol: issues.isEmpty ? "checkmark.seal.fill" : "exclamationmark.bubble.fill",
+                tint: issues.isEmpty ? .green : .orange,
+                trailing: AnyView(
+                    Button("关闭") { dismiss() }
+                        .dectGlassButton(prominent: false)
+                        .keyboardShortcut(.cancelAction)
+                )
+            )
 
             if issues.isEmpty {
                 ContentUnavailableView(
@@ -1096,40 +1154,42 @@ struct TranslationConsistencyResultsView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(issues) { issue in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(issue.key).font(.headline)
-                            Text("第 \(issue.rowIndex) 行 · \(issue.targetLanguageName)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if let onJump {
-                                Button("定位词条") { onJump(issue) }
-                                    .controlSize(.small)
-                                    .buttonStyle(.bordered)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(issues) { issue in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .center, spacing: 8) {
+                                    Text(issue.key).font(.headline)
+                                    GlassStatusPill(text: "第 \(issue.rowIndex) 行 · \(issue.targetLanguageName)")
+                                    Spacer()
+                                    if let onJump {
+                                        Button("定位词条") { onJump(issue) }
+                                            .controlSize(.small)
+                                            .dectGlassButton(prominent: false)
+                                    }
+                                    if let onApply, let suggestion = issue.suggestion, !suggestion.isEmpty {
+                                        Button("一键采纳建议") { onApply(issue) }
+                                            .controlSize(.small)
+                                            .dectGlassButton(prominent: true)
+                                    }
+                                }
+                                labeledText("原文（\(issue.sourceLanguage)）", issue.sourceText)
+                                labeledText("当前译文（\(issue.targetLanguage)）", issue.currentTranslation)
+                                labeledText("AI 判断", issue.reason)
+                                if let suggestion = issue.suggestion, !suggestion.isEmpty {
+                                    labeledText("建议译文", suggestion)
+                                }
                             }
-                            if let onApply, let suggestion = issue.suggestion, !suggestion.isEmpty {
-                                Button("一键采纳建议") { onApply(issue) }
-                                    .controlSize(.small)
-                                    .buttonStyle(.borderedProminent)
-                            }
-                        }
-                        labeledText("原文（\(issue.sourceLanguage)）", issue.sourceText)
-                        labeledText("当前译文（\(issue.targetLanguage)）", issue.currentTranslation)
-                        labeledText("AI 判断", issue.reason)
-                        if let suggestion = issue.suggestion, !suggestion.isEmpty {
-                            labeledText("建议译文", suggestion)
+                            .dectGroupedCard(cornerRadius: 11, padding: 14)
+                            .textSelection(.enabled)
                         }
                     }
-                    .padding(.vertical, 7)
-                    .textSelection(.enabled)
                 }
-                .listStyle(.inset)
+                .dectSoftScrollEdges(.vertical)
             }
         }
         .padding(24)
-        .frame(minWidth: 740, minHeight: 540)
+        .frame(minWidth: 760, minHeight: 540)
     }
 
     private func labeledText(_ label: String, _ value: String) -> some View {

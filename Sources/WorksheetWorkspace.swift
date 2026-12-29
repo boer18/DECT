@@ -3468,93 +3468,194 @@ struct GridEditorPane: View {
     @State private var showsColumnFilterPopover = false
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.caption.weight(.semibold)).foregroundStyle(.tint)
-                    Text(model.snapshot?.fileURL.lastPathComponent ?? "选择一张表").font(.headline).lineLimit(1)
+            // Native macOS Document Header Bar
+            HStack(spacing: 10) {
+                HStack(spacing: 9) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.14))
+                        Image(systemName: "tablecells.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(.tint)
+                    }
+                    .frame(width: 28, height: 28)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(title)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text(model.snapshot?.fileURL.lastPathComponent ?? "选择一张表")
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                    }
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
                     TextField("搜索当前表格", text: $model.searchText)
                         .textFieldStyle(.plain)
+                        .font(.system(size: 12))
                         .onSubmit { model.nextSearchMatch() }
                         .help("搜索当前工作表中的单元格内容、公式或计算结果")
                     if !model.searchText.isEmpty {
                         Button { model.searchText = "" } label: {
                             Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
                         }.buttonStyle(.plain).foregroundStyle(.secondary).help("清除搜索")
                     }
                     if !model.searchSummary.isEmpty {
                         Text(model.searchSummary)
-                            .font(.caption.monospacedDigit())
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .fixedSize()
                     }
+                    Divider().frame(height: 12).opacity(0.45)
                     Button { model.previousSearchMatch() } label: {
-                        Image(systemName: "chevron.up")
+                        Image(systemName: "chevron.up").font(.system(size: 10.5, weight: .semibold))
                     }.buttonStyle(.plain)
                         .disabled(model.searchMatches.isEmpty || model.isSearching)
                         .help("上一个匹配")
                     Button { model.nextSearchMatch() } label: {
-                        Image(systemName: "chevron.down")
+                        Image(systemName: "chevron.down").font(.system(size: 10.5, weight: .semibold))
                     }.buttonStyle(.plain)
                         .disabled(model.searchMatches.isEmpty || model.isSearching)
                         .help("下一个匹配")
                     Button { model.showsReplaceBar.toggle() } label: {
                         Image(systemName: "arrow.2.squarepath")
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(model.showsReplaceBar ? Color.accentColor : Color.secondary)
                     }.buttonStyle(.plain)
                         .keyboardShortcut("h", modifiers: .command)
                         .help("查找与替换 (⌘H)")
                 }
-                .padding(.horizontal, 8).frame(width: 310, height: 27)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
-                Button { model.undo() } label: { Image(systemName: "arrow.uturn.backward") }.disabled(!model.canUndo || model.isBusy).help("撤销 ⌘Z")
-                Button("保存\(model.hasPendingChanges ? (model.dirtySheetCount > 1 ? "（\(model.dirtySheetCount)表待存）" : "（待保存）") : "")") { commit(); model.save() }
-                    .buttonStyle(.borderedProminent).disabled(!model.hasPendingChanges || model.isBusy)
-                Menu {
-                    Button("保存并导表") { commit(); model.save(afterSave: exportAction) }.disabled(exportAction == nil)
-                    Button("重新读取") { if let s = model.snapshot { model.load(s.fileURL, sheetPath: s.sheet.archivePath) } }.disabled(model.hasPendingChanges)
-                    Button("外部打开") { if let s = model.snapshot { NSWorkspace.shared.open(s.fileURL) } }
-                    Button("在 Finder 中显示") { if let s = model.snapshot { NSWorkspace.shared.activateFileViewerSelecting([s.fileURL]) } }
-                } label: { Image(systemName: "ellipsis") }.disabled(model.isBusy || model.snapshot == nil)
-            }.padding(12)
+                .padding(.horizontal, 10).frame(width: 318, height: 28)
+                .background(.quaternary.opacity(0.65), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+
+                DECTGlassContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Button { model.undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                            .dectGlassButton(prominent: false)
+                            .controlSize(.small)
+                            .disabled(!model.canUndo || model.isBusy)
+                            .help("撤销 ⌘Z")
+                        Button("保存\(model.hasPendingChanges ? (model.dirtySheetCount > 1 ? "（\(model.dirtySheetCount)表）" : "（待存）") : "")") {
+                            commit(); model.save()
+                        }
+                        .dectGlassButton(prominent: true, tint: model.hasPendingChanges ? .orange : .accentColor)
+                        .controlSize(.small)
+                        .disabled(!model.hasPendingChanges || model.isBusy)
+                        Menu {
+                            Button("保存并导表") { commit(); model.save(afterSave: exportAction) }.disabled(exportAction == nil)
+                            Button("重新读取") { if let s = model.snapshot { model.load(s.fileURL, sheetPath: s.sheet.archivePath) } }.disabled(model.hasPendingChanges)
+                            Divider()
+                            Button("外部打开") { if let s = model.snapshot { NSWorkspace.shared.open(s.fileURL) } }
+                            Button("在 Finder 中显示") { if let s = model.snapshot { NSWorkspace.shared.activateFileViewerSelecting([s.fileURL]) } }
+                        } label: { Image(systemName: "ellipsis.circle") }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .frame(width: 24, height: 24)
+                            .disabled(model.isBusy || model.snapshot == nil)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.bar)
+
             if model.showsReplaceBar, model.snapshot != nil {
+                Divider().opacity(0.45)
                 HStack(spacing: 8) {
-                    Image(systemName: "arrow.2.squarepath").foregroundStyle(.secondary)
+                    Image(systemName: "arrow.2.squarepath")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.tint)
                     TextField("替换为…", text: $model.replaceText)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .padding(.horizontal, 10).frame(height: 25)
+                        .background(.quaternary.opacity(0.55), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6))
                         .onSubmit { model.replaceCurrentMatch() }
                     Button("替换当前") { commit(); model.replaceCurrentMatch() }
+                        .dectGlassButton(prominent: false)
                         .disabled(model.searchMatches.isEmpty || model.isBusy || model.isSearching)
                     Button("全部替换") { commit(); model.replaceAllMatches() }
+                        .dectGlassButton(prominent: true)
                         .disabled(model.searchMatches.isEmpty || model.isBusy || model.isSearching)
-                    Button { model.showsReplaceBar = false } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                    Button { model.showsReplaceBar = false } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 13))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
                 .controlSize(.small)
-                .padding(.horizontal, 12).padding(.bottom, 8)
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(Color.accentColor.opacity(0.05))
             }
+
             if let snapshot = model.snapshot {
+                Divider().opacity(0.45)
+                // Apple Numbers-style Sheet Tab Pills
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         ForEach(snapshot.sheets) { sheet in
+                            let selected = sheet == snapshot.sheet
                             let dirty = model.hasDraft(forSheet: sheet.archivePath)
-                            Button("\(sheet.name)\(dirty ? " ●" : "")") {
+                            Button {
                                 commitFormulaBar()
                                 model.load(snapshot.fileURL, sheetPath: sheet.archivePath)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(sheet.name)
+                                        .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                                        .lineLimit(1)
+                                    if dirty {
+                                        Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 24)
+                                .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.78))
+                                .background {
+                                    if selected {
+                                        Capsule()
+                                            .fill(Color.accentColor.opacity(0.14))
+                                            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.30), lineWidth: 0.75))
+                                    } else {
+                                        Capsule().fill(Color.primary.opacity(0.045))
+                                    }
+                                }
                             }
-                                .buttonStyle(.bordered).tint(sheet == snapshot.sheet ? .accentColor : .secondary)
-                                .disabled(model.isBusy)
+                            .buttonStyle(.plain)
+                            .disabled(model.isBusy)
                         }
-                    }.padding(.horizontal, 12).padding(.bottom, 8)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
                 }
+                .dectSoftScrollEdges(.horizontal)
+                .background(.bar.opacity(0.65))
+
+                // Formula & Cell Content Bar
                 HStack(spacing: 8) {
-                    Text(model.selectionLabel).font(.caption.monospaced()).frame(minWidth: 72)
+                    Text(model.selectionLabel)
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.tint)
+                        .padding(.horizontal, 9)
+                        .frame(minWidth: 68, minHeight: 25)
+                        .background(Color.accentColor.opacity(0.10), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.6))
                     TextField("单元格内容或公式", text: $formulaBarDraft)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .padding(.horizontal, 9).frame(height: 26)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(formulaBarFocused ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.12), lineWidth: formulaBarFocused ? 1.2 : 0.75)
+                        )
                         .focused($formulaBarFocused)
                         .onSubmit { commitFormulaBar(); commit() }
                         .onChange(of: formulaBarFocused) { _, focused in
@@ -3562,12 +3663,25 @@ struct GridEditorPane: View {
                         }
                         .help("选中公式单元格时显示完整公式；回车或失焦后提交（支持整句单次撤销）")
                         .disabled(model.isBusy)
-                    Button { commitFormulaBar(); commit() } label: { Image(systemName: "checkmark") }.help("应用到选中的起始单元格")
-                    Button { commitFormulaBar(); commit(); model.showingFullContent = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                        .help("展开查看当前单元格的完整内容")
-                }.padding(.horizontal, 12).padding(.bottom, 8)
-                Divider()
-                HStack {
+                    Button { commitFormulaBar(); commit() } label: { Image(systemName: "checkmark") }
+                        .dectGlassButton(prominent: false)
+                        .controlSize(.small)
+                        .help("应用到选中的起始单元格")
+                    Button { commitFormulaBar(); commit(); model.showingFullContent = true } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .dectGlassButton(prominent: false)
+                    .controlSize(.small)
+                    .help("展开查看当前单元格的完整内容")
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+                .background(.bar.opacity(0.65))
+
+                Divider().opacity(0.5)
+
+                // Micro Utility & Zoom Bar
+                HStack(spacing: 8) {
                     Menu {
                         Button("一键冻结 Luban 表头（##）") { commit(); model.freezeLubanHeaders() }
                         Divider()
@@ -3579,7 +3693,9 @@ struct GridEditorPane: View {
                             model.revision += 1
                         }
                         Button("取消冻结") { model.frozenRows = 0; model.frozenColumns = 0; model.revision += 1 }
-                    } label: { Label(model.frozenRows + model.frozenColumns == 0 ? "冻结" : "冻结 \(model.frozenRows) 行 · \(model.frozenColumns) 列", systemImage: "pin") }
+                    } label: {
+                        Label(model.frozenRows + model.frozenColumns == 0 ? "冻结" : "冻结 \(model.frozenRows) 行 · \(model.frozenColumns) 列", systemImage: "pin")
+                    }
                     Menu("选择") {
                         Button("选中当前整行") { model.selectRows(model.anchor.row, extending: false) }
                         Button("选中当前整列") { model.selectColumns(model.anchor.column, extending: false) }
@@ -3601,10 +3717,14 @@ struct GridEditorPane: View {
                     .popover(isPresented: $showsColumnFilterPopover) {
                         let col = model.anchor.column
                         let values = model.columnQuickValues(for: col)
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("\(GridAddress.columnName(col)) 列值分布（点击定位）").font(.headline)
+                        VStack(alignment: .leading, spacing: 10) {
+                            GlassSheetHeader(
+                                title: "\(GridAddress.columnName(col)) 列值分布",
+                                subtitle: "点击任意值即可快速筛选定位",
+                                symbol: "line.3.horizontal.decrease.circle"
+                            )
                             if values.isEmpty {
-                                Text("当前列暂无有效数据。").foregroundStyle(.secondary).font(.caption)
+                                Text("当前列暂无有效数据。").foregroundStyle(.secondary).font(.caption).padding(.vertical, 8)
                             } else {
                                 List(values, id: \.value) { item in
                                     Button {
@@ -3614,12 +3734,15 @@ struct GridEditorPane: View {
                                         HStack {
                                             Text(item.value).lineLimit(1)
                                             Spacer()
-                                            Text("\(item.count) 行").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                            GlassStatusPill(text: "\(item.count) 行")
                                         }
                                     }.buttonStyle(.plain)
-                                }.frame(width: 280, height: 260)
+                                }
+                                .listStyle(.inset)
+                                .dectSoftScrollEdges(.vertical)
+                                .frame(width: 290, height: 260)
                             }
-                        }.padding(14)
+                        }.padding(16)
                     }
                     Button {
                         commit(); model.runHealthCheck()
@@ -3628,34 +3751,45 @@ struct GridEditorPane: View {
                     }
                     .help("检查重复主键 ID、Luban ##type 类型不匹配和公式错误")
                     .popover(isPresented: $model.showsHealthCheck) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text("表格体检（\(model.healthIssues.count)）").font(.headline)
-                                Spacer()
-                                Button("重新检查") { model.runHealthCheck() }.controlSize(.small)
-                            }
+                        VStack(alignment: .leading, spacing: 12) {
+                            GlassSheetHeader(
+                                title: "表格体检（\(model.healthIssues.count)）",
+                                subtitle: "检查重复主键、Luban 类型与公式异常",
+                                symbol: model.healthIssues.isEmpty ? "checkmark.shield.fill" : "exclamationmark.shield.fill",
+                                tint: model.healthIssues.isEmpty ? .green : .orange,
+                                trailing: AnyView(
+                                    Button("重新检查") { model.runHealthCheck() }
+                                        .dectGlassButton(prominent: false)
+                                        .controlSize(.small)
+                                )
+                            )
                             if model.healthIssues.isEmpty {
                                 Label("未发现重复主键、类型冲突或公式错误", systemImage: "checkmark.circle.fill")
-                                    .foregroundStyle(.green).padding(.vertical, 12)
+                                    .foregroundStyle(.green)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .dectGroupedCard(cornerRadius: 10, padding: 12)
                             } else {
                                 List(model.healthIssues) { issue in
                                     Button {
                                         model.jumpTo(issue.address)
                                         model.showsHealthCheck = false
                                     } label: {
-                                        VStack(alignment: .leading, spacing: 2) {
+                                        VStack(alignment: .leading, spacing: 3) {
                                             HStack {
-                                                Text(issue.kind).font(.caption.weight(.semibold))
-                                                    .foregroundStyle(issue.kind == "重复主键" ? .red : .orange)
+                                                GlassStatusPill(text: issue.kind, color: issue.kind == "重复主键" ? .red : .orange)
                                                 Spacer()
                                                 Text(issue.address.reference).font(.caption.monospaced()).foregroundStyle(.secondary)
                                             }
                                             Text(issue.detail).font(.caption).lineLimit(2)
                                         }
+                                        .padding(.vertical, 2)
                                     }.buttonStyle(.plain)
-                                }.frame(width: 360, height: 280)
+                                }
+                                .listStyle(.inset)
+                                .dectSoftScrollEdges(.vertical)
+                                .frame(width: 380, height: 280)
                             }
-                        }.padding(14)
+                        }.padding(16)
                     }
                     Menu("自适应") {
                         Button("智能适配行高与列宽") { commit(); model.fitColumns(); model.adaptiveRows = true }
@@ -3665,56 +3799,114 @@ struct GridEditorPane: View {
                         Button("恢复默认行高、列宽") { commit(); model.resetCellLayout() }
                     }.help("列宽 120～360，行高最多 96；超长内容可在内容栏右侧展开查看")
                     Spacer()
-                    Button("−") { commit(); model.setZoom(model.zoom - 0.1) }
-                    Text("\(Int((model.zoom * 100).rounded()))%")
-                        .monospacedDigit().frame(width: 42)
-                    Button("+") { commit(); model.setZoom(model.zoom + 0.1) }
-                    Button("重置大小") { commit(); model.setZoom(1) }
-                }.controlSize(.small).padding(.horizontal, 12).padding(.vertical, 5)
+                    HStack(spacing: 4) {
+                        Button { commit(); model.setZoom(model.zoom - 0.1) } label: {
+                            Image(systemName: "minus").font(.system(size: 10, weight: .bold))
+                                .frame(width: 20, height: 20)
+                        }.buttonStyle(.plain)
+                        Button { commit(); model.setZoom(1) } label: {
+                            Text("\(Int((model.zoom * 100).rounded()))%")
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .frame(width: 38, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击恢复 100% 缩放")
+                        Button { commit(); model.setZoom(model.zoom + 0.1) } label: {
+                            Image(systemName: "plus").font(.system(size: 10, weight: .bold))
+                                .frame(width: 20, height: 20)
+                        }.buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(.quaternary.opacity(0.55), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6))
+                }
+                .controlSize(.small)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(.bar.opacity(0.35))
+
+                Divider().opacity(0.45)
                 CellGrid(model: model)
-                Divider()
-                HStack {
-                    Text("\(snapshot.rowCount) 行 · \(snapshot.columnCount) 列").font(.caption).foregroundStyle(.secondary)
-                    Text("拖动选区右下角小方块可填充").font(.caption).foregroundStyle(.secondary)
+                Divider().opacity(0.45)
+
+                // Compact Status & Clipboard Strip
+                HStack(spacing: 10) {
+                    GlassStatusPill(text: "\(snapshot.rowCount) 行 · \(snapshot.columnCount) 列", symbol: "grid")
+                    Text("拖动选区右下角小方块可填充")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                     Spacer()
-                    Button("复制选区") { model.copy() }.help("拖选或 Shift 点击选择范围 · ⌘C")
-                    Button("粘贴") { model.paste() }.disabled(model.isBusy).help("从选区左上角粘贴 · ⌘V")
-                }.controlSize(.small).padding(10)
+                    Button("复制选区") { model.copy() }
+                        .dectGlassButton(prominent: false)
+                        .help("拖选或 Shift 点击选择范围 · ⌘C")
+                    Button("粘贴") { model.paste() }
+                        .dectGlassButton(prominent: false)
+                        .disabled(model.isBusy)
+                        .help("从选区左上角粘贴 · ⌘V")
+                }
+                .controlSize(.small)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.bar)
             } else if model.isBusy {
                 Spacer(); ProgressView("正在读取表格…"); Spacer()
             } else {
                 ContentUnavailableView("选择一张表", systemImage: "tablecells", description: Text("从左侧选择表格，或打开另一项目的同名表并排编辑。"))
             }
             if let message = model.message {
-                Text(message).font(.caption).foregroundStyle(model.isError ? Color.red : Color.secondary)
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                Divider().opacity(0.4)
+                HStack(spacing: 6) {
+                    Image(systemName: model.isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(model.isError ? Color.red : Color.secondary)
+                    Text(message)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(model.isError ? Color.red : Color.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(model.isError ? Color.red.opacity(0.08) : Color.clear)
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
         .sheet(isPresented: $model.showingFullContent) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("完整内容 · \(model.anchor.reference)").font(.headline)
-                    Spacer()
-                    Button("复制内容") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(model.inputText(model.anchor), forType: .string)
-                    }
-                    Button("关闭") { model.showingFullContent = false }.keyboardShortcut(.cancelAction)
-                }
+            VStack(alignment: .leading, spacing: 14) {
+                GlassSheetHeader(
+                    title: "完整内容 · \(model.anchor.reference)",
+                    subtitle: "只读视图 · 公式单元格展示原始公式",
+                    symbol: "doc.text.magnifyingglass",
+                    trailing: AnyView(
+                        HStack(spacing: 8) {
+                            Button("复制内容") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(model.inputText(model.anchor), forType: .string)
+                            }
+                            .dectGlassButton(prominent: false)
+                            Button("关闭") { model.showingFullContent = false }
+                                .dectGlassButton(prominent: true)
+                                .keyboardShortcut(.cancelAction)
+                        }
+                    )
+                )
                 ScrollView {
                     Text(model.inputText(model.anchor).isEmpty ? "（空单元格）" : model.inputText(model.anchor))
-                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .topLeading)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                Text("此窗口只读；修改内容请使用单元格编辑或上方内容栏。公式单元格展示原始公式。")
+                        .font(.system(size: 13, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                }
+                .dectSoftScrollEdges(.vertical)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .dectGroupedCard(cornerRadius: 10, padding: 14)
+                Text("修改内容请使用单元格编辑或上方内容栏。")
                     .font(.caption).foregroundStyle(.secondary)
-            }.padding(20).frame(minWidth: 520, idealWidth: 680, minHeight: 360, idealHeight: 480)
+            }.padding(22).frame(minWidth: 520, idealWidth: 680, minHeight: 360, idealHeight: 480)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .overlay {
             if showsSelectionBorder {
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(Color.accentColor, lineWidth: 2)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 2)
                     .allowsHitTesting(false)
             }
         }

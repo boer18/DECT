@@ -1437,69 +1437,142 @@ struct FolderComparisonView: View {
     let openFiles: ((URL?, URL?) -> Void)?
     var cloud: CloudComparisonControls? = nil
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                if cloud == nil {
-                    Picker("对比来源", selection: $model.sourceMode) {
-                        ForEach(ComparisonSourceMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
-                    }.labelsHidden().pickerStyle(.segmented).frame(width: 220).fixedSize().disabled(model.isRunning)
+        let content = VStack(spacing: 0) {
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    if cloud == nil {
+                        Picker("对比来源", selection: $model.sourceMode) {
+                            ForEach(ComparisonSourceMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                        }.labelsHidden().pickerStyle(.segmented).frame(width: 220).fixedSize().disabled(model.isRunning)
+                    }
+                    Spacer(minLength: 4)
+                    DECTGlassContainer(spacing: 6) {
+                        HStack(spacing: 6) {
+                            if let cloud, cloud.preparing {
+                                Button("停止下载", action: cloud.cancel)
+                                    .dectGlassButton(prominent: false, tint: .red)
+                                    .controlSize(.small)
+                            }
+                            if model.isRunning {
+                                Button("停止") { model.stop() }
+                                    .dectGlassButton(prominent: false, tint: .red)
+                                    .controlSize(.small)
+                            }
+                            if !model.isRunning && !model.files.isEmpty {
+                                Button("核对完成") { model.finishReview() }
+                                    .dectGlassButton(prominent: false, tint: .green)
+                                    .controlSize(.small)
+                                    .help("结束本次对比并释放已加载的差异数据")
+                            }
+                            Button(cloud?.preparing == true ? "正在下载…" : (model.isRunning ? "对比中…" : "开始对比")) {
+                                if let cloud { cloud.run() } else { model.run() }
+                            }
+                            .dectGlassButton(prominent: true)
+                            .controlSize(.small)
+                            .disabled(model.isRunning || cloud?.preparing == true || !(cloud?.canRun ?? model.canRun))
+                        }
+                    }
                 }
-                Spacer(minLength: 4)
-                Button(cloud?.preparing == true ? "正在下载…" : (model.isRunning ? "对比中…" : "开始对比")) {
-                    if let cloud { cloud.run() } else { model.run() }
-                }.buttonStyle(.borderedProminent).disabled(model.isRunning || cloud?.preparing == true || !(cloud?.canRun ?? model.canRun))
-                if let cloud, cloud.preparing { Button("停止下载", action: cloud.cancel) }
-                if model.isRunning { Button("停止") { model.stop() } }
-                if !model.isRunning && !model.files.isEmpty {
-                    Button("核对完成") { model.finishReview() }
-                        .buttonStyle(.bordered)
-                        .tint(.green)
-                        .help("结束本次对比并释放已加载的差异数据")
+
+                HStack(spacing: 12) {
+                    if let cloud {
+                        cloud.header
+                    } else if model.sourceMode == .folders {
+                        folder(old: true)
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        folder(old: false)
+                    } else {
+                        gitSelector
+                    }
                 }
-            }.padding(.horizontal, 16).padding(.top, 12)
-            HStack(spacing: 12) {
-                if let cloud {
-                    cloud.header
-                } else if model.sourceMode == .folders {
-                    folder(old: true); Image(systemName: "arrow.right").foregroundStyle(.secondary); folder(old: false)
-                } else {
-                    gitSelector
+                .dectGroupedCard(cornerRadius: 10, padding: 10)
+
+                HStack(spacing: 10) {
+                    Toggle("仅看差异", isOn: $model.onlyDifferences).toggleStyle(.checkbox)
+                    Toggle("按唯一 ID/key 对齐行", isOn: $model.alignKeys).toggleStyle(.checkbox).disabled(model.isRunning)
+                        .help("默认按内容识别行列增删；启用后进一步按唯一 ID/key 匹配重排的数据行。更改后需重新对比。")
+                    Spacer()
+                    Label("已检查 \(model.checkedCount)/\(model.reviewFiles.count)", systemImage: model.checkedCount == model.reviewFiles.count && !model.reviewFiles.isEmpty ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(model.checkedCount == model.reviewFiles.count && !model.reviewFiles.isEmpty ? .green : .secondary)
+                    ProgressView(value: model.checkedProgress).frame(width: 84)
+                    ForEach(ComparisonStatus.allCases, id: \.self) { s in
+                        let count = model.files.filter { $0.status == s }.count
+                        if count > 0 || !model.files.isEmpty {
+                            GlassStatusPill(text: "\(s.rawValue) \(count)", color: s.color)
+                        }
+                    }
+                    Button("导出差异报告") { model.exportReport() }
+                        .dectGlassButton(prominent: false)
+                        .controlSize(.small)
+                        .disabled(model.files.isEmpty || model.isRunning)
                 }
-            }.padding(16)
-            HStack {
-                Toggle("仅看差异", isOn: $model.onlyDifferences).toggleStyle(.checkbox)
-                Toggle("按唯一 ID/key 对齐行", isOn: $model.alignKeys).toggleStyle(.checkbox).disabled(model.isRunning).help("默认按内容识别行列增删；启用后进一步按唯一 ID/key 匹配重排的数据行。更改后需重新对比。")
-                Spacer()
-                Label("已检查 \(model.checkedCount)/\(model.reviewFiles.count)", systemImage: model.checkedCount == model.reviewFiles.count && !model.reviewFiles.isEmpty ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(model.checkedCount == model.reviewFiles.count && !model.reviewFiles.isEmpty ? .green : .secondary)
-                ProgressView(value: model.checkedProgress).frame(width: 100)
-                ForEach(ComparisonStatus.allCases, id: \.self) { s in Text("\(s.rawValue) \(model.files.filter { $0.status == s }.count)").foregroundStyle(s.color).font(.caption.monospacedDigit()) }
-                Button("导出差异报告") { model.exportReport() }.disabled(model.files.isEmpty || model.isRunning)
-            }.padding(.horizontal, 16).padding(.bottom, 12)
-            if model.isRunning { ProgressView(value: model.progress).padding(.horizontal, 16) }
-            Text(model.status).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.bottom, 10)
-            Divider()
+                .font(.system(size: 12))
+
+                if model.isRunning { ProgressView(value: model.progress) }
+                if !model.status.isEmpty {
+                    Text(model.status)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(.bar)
+
+            Divider().opacity(0.5)
+
             GeometryReader { geometry in
                 HSplitView {
-                    VStack {
-                        TextField("搜索文件名或路径", text: $model.query).textFieldStyle(.roundedBorder).padding(10)
+                    VStack(spacing: 0) {
+                        GlassSearchField(placeholder: "搜索文件名或路径", text: $model.query)
+                            .padding(10)
+                        Divider().opacity(0.45)
                         List(selection: Binding(get: { model.selectedID }, set: { model.select($0) })) {
                             ForEach(model.visibleFiles) { file in
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(file.relativePath).lineLimit(2).font(.system(size: 12, weight: .medium))
-                                        Text("\(file.status.rawValue) · \(file.differences.count) 处差异").font(.caption).foregroundStyle(file.status.color)
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(file.relativePath)
+                                            .lineLimit(2)
+                                            .font(.system(size: 12, weight: .medium))
+                                        Text("\(file.status.rawValue) · \(file.differences.count) 处差异")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(file.status.color)
                                     }
                                     Spacer()
-                                    if model.isChecked(file) { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-                                }.padding(.vertical, 4).tag(file.id)
+                                    if model.isChecked(file) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                                .padding(.vertical, 3)
+                                .tag(file.id)
                             }
                         }
-                    }.frame(minWidth: 240, idealWidth: 280, maxWidth: 380, maxHeight: .infinity)
+                        .listStyle(.sidebar)
+                        .scrollContentBackground(.hidden)
+                        .dectSoftScrollEdges(.vertical)
+                    }
+                    .background {
+                        MacOSVibrantBackdrop(material: .sidebar, blendingMode: .withinWindow)
+                    }
+                    .frame(minWidth: 240, idealWidth: 280, maxWidth: 380, maxHeight: .infinity)
                     detail.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }.frame(width: geometry.size.width, height: geometry.size.height)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+        Group {
+            if cloud == nil {
+                content.dectContentSurface(cornerRadius: 12)
+            } else {
+                content
+            }
+        }
         .onAppear { if cloud == nil { model.configureGitProject(project) } }
         .onChange(of: project?.id) { _, _ in model.configureGitProject(project) }
         .onChange(of: model.sourceMode) { _, _ in model.sourceModeDidChange(project: project) }
@@ -1564,51 +1637,66 @@ struct FolderComparisonView: View {
             let sheetNames = model.sheetNames(for: file)
             let selectedSheet = sheetNames.contains(model.sheetFilter) ? model.sheetFilter : sheetNames.first
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(file.relativePath).font(.headline).lineLimit(1)
+                HStack(spacing: 10) {
+                    Text(file.relativePath)
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
                     Spacer()
-                    HStack(spacing: 8) {
-                        HStack(spacing: 5) {
-                            Text("缩放").font(.caption).foregroundStyle(.secondary)
-                            Button { model.adjustComparisonZoom(-0.1) } label: {
-                                Image(systemName: "minus")
-                                    .frame(width: 22, height: 20)
-                            }
+                    HStack(spacing: 4) {
+                        Button { model.adjustComparisonZoom(-0.1) } label: {
+                            Image(systemName: "minus").font(.system(size: 10, weight: .bold))
+                                .frame(width: 20, height: 20)
+                        }.buttonStyle(.plain)
+                        Button { model.resetComparisonZoom() } label: {
                             Text("\(Int(model.comparisonZoom * 100))%")
-                                .font(.caption.monospacedDigit())
-                                .frame(width: 42, height: 20)
-                            Button { model.adjustComparisonZoom(0.1) } label: {
-                                Image(systemName: "plus")
-                                    .frame(width: 22, height: 20)
-                            }
-                            Button("重置大小") { model.resetComparisonZoom() }
-                                .help("恢复为 100%；也可以用触控板捏合，或按住 ⌘ 滚轮缩放")
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .frame(width: 38, height: 20)
                         }
-                        if let openFiles {
-                            Button(model.sourceMode == .gitHistory ? "在编辑工作区打开当前表" : "在编辑工作区打开新旧表") {
-                                openFiles(model.sourceMode == .gitHistory ? nil : file.oldURL, file.newURL)
-                            }.disabled(file.oldURL?.pathExtension.lowercased() != "xlsx" && file.newURL?.pathExtension.lowercased() != "xlsx")
-                        } else if cloud != nil {
-                            Button("在编辑工作区打开新旧表") {}.disabled(true).help("云端对比结果只读")
-                        }
-                        Button(model.isChecked(file) ? "已检查" : "标记已检查") { model.markSelectedChecked() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(model.isChecked(file) ? .green : .accentColor)
-                            .disabled(model.isChecked(file))
+                        .buttonStyle(.plain)
+                        .help("点击恢复 100%；也可以用触控板捏合，或按住 ⌘ 滚轮缩放")
+                        Button { model.adjustComparisonZoom(0.1) } label: {
+                            Image(systemName: "plus").font(.system(size: 10, weight: .bold))
+                                .frame(width: 20, height: 20)
+                        }.buttonStyle(.plain)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(.quaternary.opacity(0.55), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6))
+
+                    DECTGlassContainer(spacing: 6) {
+                        HStack(spacing: 6) {
+                            if let openFiles {
+                                Button(model.sourceMode == .gitHistory ? "在编辑区打开当前表" : "在编辑区打开新旧表") {
+                                    openFiles(model.sourceMode == .gitHistory ? nil : file.oldURL, file.newURL)
+                                }
+                                .dectGlassButton(prominent: false)
+                                .controlSize(.small)
+                                .disabled(file.oldURL?.pathExtension.lowercased() != "xlsx" && file.newURL?.pathExtension.lowercased() != "xlsx")
+                            } else if cloud != nil {
+                                Button("在编辑区打开新旧表") {}
+                                    .dectGlassButton(prominent: false)
+                                    .controlSize(.small)
+                                    .disabled(true).help("云端对比结果只读")
+                            }
+                            Button(model.isChecked(file) ? "已检查" : "标记已检查") { model.markSelectedChecked() }
+                                .dectGlassButton(prominent: true, tint: model.isChecked(file) ? .green : .accentColor)
+                                .controlSize(.small)
+                                .disabled(model.isChecked(file))
+                        }
+                    }
                 }
                 if !file.note.isEmpty { Text(file.note).font(.caption).foregroundStyle(file.status == .failed ? .red : .secondary).textSelection(.enabled) }
-                HStack(spacing: 12) {
-                    Label("新增 \(file.addedCount)", systemImage: "plus.square.fill").foregroundStyle(.green)
-                    Label("删除 \(file.removedCount)", systemImage: "minus.square.fill").foregroundStyle(.red)
-                    Label("修改 \(file.modifiedCount)", systemImage: "square.fill").foregroundStyle(.purple)
+                HStack(spacing: 8) {
+                    GlassStatusPill(text: "新增 \(file.addedCount)", symbol: "plus", color: .green)
+                    GlassStatusPill(text: "删除 \(file.removedCount)", symbol: "minus", color: .red)
+                    GlassStatusPill(text: "修改 \(file.modifiedCount)", symbol: "pencil", color: .purple)
                     Text("共 \(file.differences.count) 处 · 修改显示旧值 ↓ 新值")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
                     Spacer()
-                    if let index = model.selectedIndex { Text("文件 \(index + 1)/\(model.files.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
-                }.font(.caption)
+                    if let index = model.selectedIndex {
+                        GlassStatusPill(text: "文件 \(index + 1)/\(model.files.count)")
+                    }
+                }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         ForEach(sheetNames, id: \.self) { name in
@@ -1621,35 +1709,45 @@ struct FolderComparisonView: View {
                                         Circle().fill(model.sheetDifferenceColor(file, name: name)).frame(width: 6, height: 6)
                                     }
                                 }
-                                .font(.caption.weight(isSelected ? .semibold : .regular))
-                                .foregroundStyle(isSelected ? Color.accentColor : .primary)
-                                .padding(.horizontal, 10).padding(.vertical, 5)
-                                .background(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
-                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(isSelected ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1))
-                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? Color.accentColor : .primary.opacity(0.8))
+                                .padding(.horizontal, 10).frame(height: 24)
+                                .background {
+                                    if isSelected {
+                                        Capsule()
+                                            .fill(Color.accentColor.opacity(0.14))
+                                            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.30), lineWidth: 0.75))
+                                    } else {
+                                        Capsule().fill(Color.primary.opacity(0.045))
+                                    }
+                                }
                             }
                             .buttonStyle(.plain)
                             .help(hasChanges ? "此工作表有差异" : "此工作表无差异")
                         }
                     }
                 }
+                .dectSoftScrollEdges(.horizontal)
                 HStack(spacing: 8) {
-                    TextField("搜索当前工作表的值或位置", text: $model.cellQuery).textFieldStyle(.roundedBorder)
+                    GlassSearchField(placeholder: "搜索当前工作表的值或位置", text: $model.cellQuery)
+                        .frame(maxWidth: 320)
                     if let selectedSheet, !model.cellQuery.isEmpty {
                         let projection = model.projection(for: file, sheetName: selectedSheet)
-                        Text("匹配 \(model.matchingCellCount(for: projection)) 个")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                        GlassStatusPill(text: "匹配 \(model.matchingCellCount(for: projection)) 个", color: .accentColor)
                     }
                     Spacer(minLength: 4)
                     if let position = model.activeDifferencePosition {
-                        Text("改动 \(position + 1)/\(model.selectedSheetDifferences.count)")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
-                        Button { model.moveDifference(-1) } label: {
-                            Image(systemName: "chevron.up")
-                        }.help("上一个改动")
-                        Button { model.moveDifference(1) } label: {
-                            Image(systemName: "chevron.down")
-                        }.help("下一个改动")
+                        GlassStatusPill(text: "改动 \(position + 1)/\(model.selectedSheetDifferences.count)", color: .purple)
+                        DECTGlassContainer(spacing: 4) {
+                            HStack(spacing: 4) {
+                                Button { model.moveDifference(-1) } label: {
+                                    Image(systemName: "chevron.up")
+                                }.dectGlassButton(prominent: false).controlSize(.small).help("上一个改动")
+                                Button { model.moveDifference(1) } label: {
+                                    Image(systemName: "chevron.down")
+                                }.dectGlassButton(prominent: false).controlSize(.small).help("下一个改动")
+                            }
+                        }
                     } else {
                         Text("当前工作表无改动").font(.caption).foregroundStyle(.secondary).fixedSize()
                     }

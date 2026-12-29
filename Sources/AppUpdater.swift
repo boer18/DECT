@@ -431,26 +431,53 @@ struct AppUpdatePanel: View {
     @ObservedObject var updater: AppUpdater
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(updater.hasUpdate ? "发现新版本" : "表格工具 · 版本与更新").font(.title2.bold())
-            Text("当前版本 \(AppUpdater.currentVersion) · Build \(AppUpdater.currentBuild)").foregroundStyle(.secondary)
+            GlassSheetHeader(
+                title: updater.hasUpdate ? "发现新版本" : "表格工具 · 版本与更新",
+                subtitle: "当前版本 v\(AppUpdater.currentVersion) · Build \(AppUpdater.currentBuild)",
+                symbol: updater.hasUpdate ? "arrow.down.circle.fill" : "sparkles",
+                tint: updater.hasUpdate ? .green : .accentColor
+            )
             if let release = updater.release {
-                Text("最新发布：\(release.tag_name)").font(.headline)
-                ScrollView { Text(release.body ?? "本版本未提供更新说明。").textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                    .frame(minHeight: 160, maxHeight: 260)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        GlassStatusPill(text: "最新发布 \(release.tag_name)", symbol: "tag.fill", color: updater.hasUpdate ? .green : .accentColor)
+                        Spacer()
+                    }
+                    ScrollView {
+                        Text(release.body ?? "本版本未提供更新说明。")
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .dectSoftScrollEdges(.vertical)
+                    .frame(minHeight: 160, maxHeight: 240)
+                }
+                .dectGroupedCard(cornerRadius: 11, padding: 14)
             }
             Toggle("自动检查更新（启动时及每 4 小时）", isOn: $updater.automatic)
-            HStack { if updater.busy { ProgressView().controlSize(.small) }; Text(updater.status).font(.callout) }
-            HStack {
+            HStack(spacing: 8) {
+                if updater.busy { ProgressView().controlSize(.small) }
+                Text(updater.status).font(.callout).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
                 Link("发布页", destination: URL(string: "https://github.com/boer18/DECT/releases")!)
+                    .font(.callout)
                 Spacer()
                 Button("本次更新说明") { updater.showReleaseNotes() }
-                Button("关闭") { updater.showsPanel = false }.disabled(updater.busy)
-                Button("检查更新") { Task { await updater.check() } }.disabled(updater.busy)
+                    .dectGlassButton(prominent: false)
+                Button("关闭") { updater.showsPanel = false }
+                    .dectGlassButton(prominent: false)
+                    .disabled(updater.busy)
+                Button("检查更新") { Task { await updater.check() } }
+                    .dectGlassButton(prominent: !updater.hasUpdate)
+                    .disabled(updater.busy)
                 if updater.hasUpdate {
-                    Button("安装并重启") { Task { await updater.install() } }.buttonStyle(.borderedProminent).disabled(updater.busy)
+                    Button("安装并重启") { Task { await updater.install() } }
+                        .dectGlassButton(prominent: true, tint: .green)
+                        .disabled(updater.busy)
                 }
             }
-        }.padding(24).frame(width: 550)
+        }.padding(24).frame(width: 580)
     }
 }
 
@@ -459,15 +486,17 @@ struct AppReleaseNotesPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("功能与 Bug 更新说明").font(.title2.bold())
-                    Text(updater.releaseNotesRangeDescription).font(.callout).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("知道了") { updater.dismissReleaseNotes() }
-            }
-            Divider()
+            GlassSheetHeader(
+                title: "功能与 Bug 更新说明",
+                subtitle: updater.releaseNotesRangeDescription,
+                symbol: "sparkles.rectangle.stack.fill",
+                trailing: AnyView(
+                    Button("知道了") { updater.dismissReleaseNotes() }
+                        .dectGlassButton(prominent: true)
+                        .keyboardShortcut(.cancelAction)
+                )
+            )
+            Divider().opacity(0.5)
             if updater.releaseNotesLoading && updater.releaseNotes.isEmpty {
                 HStack { ProgressView().controlSize(.small); Text("正在读取更新说明…").foregroundStyle(.secondary) }
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -478,34 +507,38 @@ struct AppReleaseNotesPanel: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 12) {
                         ForEach(updater.releaseNotes) { section in
                             VStack(alignment: .leading, spacing: 9) {
                                 HStack {
-                                    Text("v\(section.version)").font(.headline.monospacedDigit())
+                                    GlassStatusPill(text: "v\(section.version)", symbol: "tag.fill", color: .accentColor)
                                     Spacer()
-                                    Link("查看发布页", destination: section.releaseURL)
-                                        .font(.caption)
+                                    Link("查看发布页 →", destination: section.releaseURL)
+                                        .font(.caption.weight(.medium))
                                 }
                                 ForEach(section.items, id: \.self) { item in
                                     HStack(alignment: .firstTextBaseline, spacing: 9) {
-                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                                        Text(item).fixedSize(horizontal: false, vertical: true)
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.green)
+                                        Text(item)
+                                            .font(.callout)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
                             }
-                            .padding(14)
-                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                            .dectGroupedCard(cornerRadius: 11, padding: 14)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .dectSoftScrollEdges(.vertical)
             }
             if !updater.releaseNotesStatus.isEmpty && !updater.releaseNotes.isEmpty {
                 Text(updater.releaseNotesStatus).font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(24)
-        .frame(width: 620, height: 520)
+        .frame(width: 640, height: 540)
     }
 }

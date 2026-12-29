@@ -273,31 +273,47 @@ struct AppHelpView: View {
                 Section("表格工具帮助") {
                     ForEach(visibleTopics) { topic in
                         Label(topic.title, systemImage: topic.icon)
+                            .symbolRenderingMode(.hierarchical)
                             .tag(topic.id)
                     }
                 }
             }
             .listStyle(.sidebar)
+            .dectSoftScrollEdges(.vertical)
             .searchable(text: $model.query, placement: .sidebar, prompt: "搜索帮助")
             .navigationTitle("帮助")
         } detail: {
             if let topic = selectedTopic {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label(topic.title, systemImage: topic.icon)
-                                .font(.largeTitle.weight(.semibold))
-                                .symbolRenderingMode(.hierarchical)
-                            Text(topic.summary)
-                                .font(.title3)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 20) {
+                        HStack(alignment: .top, spacing: 14) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.14))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                            .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 0.75)
+                                    )
+                                Image(systemName: topic.icon)
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(.tint)
+                            }
+                            .frame(width: 48, height: 48)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(topic.title)
+                                    .font(.system(size: 24, weight: .bold))
+                                Text(topic.summary)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
 
                         ForEach(topic.blocks) { block in
-                            VStack(alignment: .leading, spacing: 9) {
+                            VStack(alignment: .leading, spacing: 10) {
                                 Text(block.title)
-                                    .font(.title3.weight(.semibold))
+                                    .font(.system(size: 15.5, weight: .semibold))
                                 if let text = block.text {
                                     Text(text)
                                         .font(.body)
@@ -314,16 +330,23 @@ struct AppHelpView: View {
                                     }
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .dectGroupedCard(cornerRadius: 12, padding: 16)
                         }
                     }
                     .frame(maxWidth: 820, alignment: .leading)
-                    .padding(34)
+                    .padding(30)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                .background(Color(nsColor: .windowBackgroundColor))
+                .dectSoftScrollEdges(.vertical)
+                .background {
+                    MacOSVibrantBackdrop(material: .underWindowBackground, blendingMode: .behindWindow)
+                        .ignoresSafeArea()
+                }
                 .toolbar {
                     ToolbarItem(placement: .automatic) {
                         Button("关闭") { dismiss() }
+                            .dectGlassButton(prominent: false)
                     }
                 }
             } else {

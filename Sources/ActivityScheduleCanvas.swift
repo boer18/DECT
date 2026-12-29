@@ -395,8 +395,10 @@ private final class GanttRulerNSView: NSView {
             let spanStartX = CGFloat(cursor) * dayWidth - scrollOffsetX
             let spanEndX = CGFloat(cursor + count) * dayWidth - scrollOffsetX
             let labelX = max(8, spanStartX + 8)
-            if labelX < spanEndX - 30 {
-                ("\(c.year)年\(c.month)月" as NSString).draw(at: NSPoint(x: labelX, y: 4.5), withAttributes: monthAttrs)
+            let monthTitle = "\(c.year)年\(c.month)月" as NSString
+            let monthWidth = monthTitle.size(withAttributes: monthAttrs).width
+            if labelX + monthWidth + 8 <= spanEndX {
+                monthTitle.draw(at: NSPoint(x: labelX, y: 4.5), withAttributes: monthAttrs)
             }
             NSColor.separatorColor.setFill()
             ctx.fill(CGRect(x: spanEndX - 0.5, y: 0, width: 1, height: monthH))

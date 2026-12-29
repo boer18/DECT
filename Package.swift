@@ -15,7 +15,7 @@ let package = Package(
                 "Assets", "Sources", "dist", "scripts", "HELP.md", "Info.plist",
                 "README.md", "build-app.sh", "Tools/inspect-language-workbooks.mjs",
                 "Tools/render-icon.swift", "Vendor/stb_vorbis.LICENSE",
-                "Vendor/stb_vorbis.c", ".github"
+                "Vendor/stb_vorbis.c"
             ],
             sources: ["Tools/VorbisPreview.c"],
             publicHeadersPath: "Tools",

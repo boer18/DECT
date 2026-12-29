@@ -423,19 +423,25 @@ struct AudioWorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             toolbar
-            Divider()
-            if project == nil {
-                ContentUnavailableView("选择项目", systemImage: "waveform", description: Text("从顶部切换到要试听或导入音频的项目。"))
-            } else if model.isLoading && model.layout == nil {
-                ProgressView("正在读取项目音频…").frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = model.loadError {
-                ContentUnavailableView("音频工作区不可用", systemImage: "exclamationmark.triangle", description: Text(error))
-            } else if let layout = model.layout {
-                audioTable(layout)
+            Divider().opacity(0.5)
+            Group {
+                if project == nil {
+                    ContentUnavailableView("选择项目", systemImage: "waveform", description: Text("从顶部切换到要试听或导入音频的项目。"))
+                } else if model.isLoading && model.layout == nil {
+                    ProgressView("正在读取项目音频…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let error = model.loadError {
+                    ContentUnavailableView("音频工作区不可用", systemImage: "exclamationmark.triangle", description: Text(error))
+                } else if let layout = model.layout {
+                    audioTable(layout)
+                        .dectSoftScrollEdges(.vertical)
+                }
             }
-            Divider()
-            transport
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                floatingTransport
+            }
         }
+        .dectContentSurface(cornerRadius: 12)
         .task(id: project?.id) {
             selection = []
             filter = .all
@@ -463,36 +469,63 @@ struct AudioWorkspaceView: View {
 
     private var toolbar: some View {
         HStack(spacing: 10) {
-            Label("音频库", systemImage: "waveform").font(.headline)
-            if model.layout != nil { Text("\(filteredRows.count) / \(model.rows.count) 项").foregroundStyle(.secondary).font(.caption) }
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.14))
+                    Image(systemName: "waveform")
+                        .font(.system(size: 13, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.tint)
+                }
+                .frame(width: 28, height: 28)
+                Text("音频库").font(.system(size: 14, weight: .semibold))
+            }
+            if model.layout != nil {
+                GlassStatusPill(text: "\(filteredRows.count) / \(model.rows.count) 项")
+            }
             Picker("音频类型", selection: $kind) {
                 Text("全部").tag(nil as AudioKind?)
                 ForEach(AudioKind.allCases) { Text($0.rawValue).tag(Optional($0)) }
             }.pickerStyle(.segmented).labelsHidden().frame(width: 220).disabled(model.layout == nil)
-            Spacer()
-            TextField("搜索音频名或路径", text: $search).textFieldStyle(.roundedBorder).frame(width: 220)
+            Spacer(minLength: 8)
+            GlassSearchField(placeholder: "搜索音频名或路径", text: $search)
+                .frame(width: 220)
                 .disabled(model.layout == nil)
             Picker("配置状态", selection: $filter) {
                 ForEach(AudioFilter.allCases) { Text($0.rawValue).tag($0) }
-            }.labelsHidden().frame(width: 100).disabled(model.layout == nil)
-            Button { model.load(project) } label: { Label("刷新", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
-                .disabled(project == nil || model.isLoading || model.isWriting).help("刷新音频列表")
-            if let project, !model.unconfiguredRows.isEmpty {
-                Button {
-                    model.generateAllMissingConfigs(for: project)
-                } label: {
-                    Label("补全配置 (\(model.unconfiguredRows.count))", systemImage: "wand.and.stars")
+            }.labelsHidden().frame(width: 96).disabled(model.layout == nil)
+
+            DECTGlassContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    Button { model.load(project) } label: { Label("刷新", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
+                        .dectGlassButton(prominent: false)
+                        .controlSize(.small)
+                        .disabled(project == nil || model.isLoading || model.isWriting).help("刷新音频列表")
+                    if let project, !model.unconfiguredRows.isEmpty {
+                        Button {
+                            model.generateAllMissingConfigs(for: project)
+                        } label: {
+                            Label("补全配置 (\(model.unconfiguredRows.count))", systemImage: "wand.and.stars")
+                        }
+                        .dectGlassButton(prominent: false, tint: .orange)
+                        .controlSize(.small)
+                        .disabled(model.isLoading || model.isWriting)
+                        .help("为当前工程所有缺失 AudioConfig 的音频批量生成 .asset 与 .meta")
+                    }
+                    Button {
+                        if let project { model.queueImport(model.chooseFiles(), for: project) }
+                    } label: { Label("导入音频…", systemImage: "square.and.arrow.down") }
+                        .dectGlassButton(prominent: true)
+                        .controlSize(.small)
+                        .disabled(!model.canQueueImport)
+                        .help("也可把音频拖到音频工作区任意位置")
                 }
-                .buttonStyle(.bordered)
-                .disabled(model.isLoading || model.isWriting)
-                .help("为当前工程所有缺失 AudioConfig 的音频批量生成 .asset 与 .meta")
             }
-            Button {
-                if let project { model.queueImport(model.chooseFiles(), for: project) }
-            } label: { Label("导入音频…", systemImage: "square.and.arrow.down") }
-                .buttonStyle(.borderedProminent).disabled(!model.canQueueImport)
-                .help("也可把音频拖到音频工作区任意位置")
-        }.padding(.horizontal, 18).padding(.vertical, 12)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
     }
 
     private func audioTable(_ layout: ProjectAudioLayout) -> some View {
@@ -586,42 +619,84 @@ struct AudioWorkspaceView: View {
         }.buttonStyle(.borderless).help(label).accessibilityLabel("\(label) \(row.name)")
     }
 
-    private var transport: some View {
+    // Apple Music-style Floating Liquid Glass Transport Capsule
+    private var floatingTransport: some View {
         HStack(spacing: 12) {
             if let row = model.current {
                 playButton(row, withLabel: true)
-                Button { model.stop() } label: { Image(systemName: "stop.fill") }
-                    .buttonStyle(.borderless).help("停止试听")
+                Button { model.stop() } label: {
+                    Image(systemName: "stop.fill").font(.system(size: 11.5))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("停止试听")
             }
-            Toggle(isOn: $model.loopsPlayback) {
-                Label("循环播放", systemImage: "repeat.1").labelStyle(.iconOnly)
-            }.toggleStyle(.button)
-                .help(model.loopsPlayback ? "循环播放已开启" : "循环播放已关闭")
+            Button {
+                model.loopsPlayback.toggle()
+            } label: {
+                Image(systemName: "repeat.1")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(model.loopsPlayback ? Color.accentColor : Color.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(model.loopsPlayback ? Color.accentColor.opacity(0.16) : Color.clear, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help(model.loopsPlayback ? "循环播放已开启" : "循环播放已关闭")
+
             if let row = model.current {
-                Text(row.name).font(.callout.weight(.medium)).lineLimit(1).frame(maxWidth: 230)
+                Text(row.name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: 220, alignment: .leading)
                 if model.isPreparing {
                     ProgressView().controlSize(.small)
                     Text("正在读取音频…").foregroundStyle(.secondary)
                     Spacer()
                 } else {
-                    Text(time(model.position)).monospacedDigit()
+                    Text(time(model.position)).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
                     Slider(value: Binding(get: { model.position }, set: model.seek), in: 0...max(0.01, model.duration))
-                        .accessibilityLabel("试听进度").frame(minWidth: 80)
-                    Text(time(model.duration)).monospacedDigit()
+                        .accessibilityLabel("试听进度")
+                        .controlSize(.small)
+                        .frame(minWidth: 100)
+                    Text(time(model.duration)).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                    Divider().frame(height: 16).opacity(0.45)
                     Image(systemName: "speaker.wave.2")
-                    Slider(value: $model.volume, in: 0...1).accessibilityLabel("试听音量").frame(width: 84)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    Slider(value: $model.volume, in: 0...1)
+                        .accessibilityLabel("试听音量")
+                        .controlSize(.small)
+                        .frame(width: 82)
                 }
             } else {
-                Label("选择一行开始试听", systemImage: "play.circle").foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.system(size: 15))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
+                    Text("双击或点击任意一行开始试听 · 支持 ↑↓ 键快速切换")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
             }
             if let feedback = model.feedback {
-                Text(feedback).lineLimit(1).foregroundStyle(.secondary).help(feedback)
+                Divider().frame(height: 16).opacity(0.45)
+                Text(feedback).font(.system(size: 11.5)).lineLimit(1).foregroundStyle(.secondary).help(feedback)
                 if !model.failures.isEmpty {
-                    Button("查看详情") { showsFailures = true }.buttonStyle(.link)
+                    Button("查看详情") { showsFailures = true }
+                        .dectGlassButton(prominent: false, tint: .orange)
+                        .controlSize(.small)
                 }
             }
-        }.font(.caption).padding(.horizontal, 18).frame(height: 49)
+        }
+        .font(.caption)
+        .padding(.horizontal, 16)
+        .frame(height: 46)
+        .dectGlass(.regular, in: Capsule())
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private func reveal(_ url: URL) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
@@ -689,14 +764,27 @@ struct AudioOperationDetails: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(feedback ?? "操作详情").font(.headline)
+            GlassSheetHeader(
+                title: feedback ?? "操作详情",
+                subtitle: "共 \(failures.count) 条异常明细",
+                symbol: "exclamationmark.triangle.fill",
+                tint: .orange
+            )
             ScrollView {
-                Text(failures.joined(separator: "\n")).textSelection(.enabled)
+                Text(failures.joined(separator: "\n"))
+                    .font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Button("关闭", action: close).keyboardShortcut(.cancelAction)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-        }.padding(20).frame(width: 520, height: 280)
+            .dectSoftScrollEdges(.vertical)
+            .dectGroupedCard(cornerRadius: 10, padding: 12)
+            HStack {
+                Spacer()
+                Button("关闭", action: close)
+                    .dectGlassButton(prominent: true)
+                    .keyboardShortcut(.cancelAction)
+            }
+        }.padding(22).frame(width: 540, height: 300)
     }
 }
 
@@ -730,25 +818,31 @@ struct AudioImportSheet: View {
     var body: some View {
         let ready = readyRequests
         let hasReplacements = ready.contains { $0.replacement != nil }
-        VStack(alignment: .leading, spacing: 13) {
-            Text("导入到 \(target.project.name)").font(.title3.bold())
-                .help(target.project.rootURL.path)
-            Text("AudioConfig：\(layout.relativePath(layout.configDirectory))").font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Text("\(requests.count) 个文件").font(.callout.weight(.medium))
-                if target.unavailableCount > 0 {
-                    Text("另有 \(target.unavailableCount) 项源音频不可用").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Menu("统一设置目录") {
-                    ForEach(layout.destinations, id: \.self) { directory in
-                        Button(directoryName(directory)) {
-                            for index in requests.indices where target.conflicts[requests[index].source] == nil {
-                                requests[index].directory = directory
+        VStack(alignment: .leading, spacing: 14) {
+            GlassSheetHeader(
+                title: "导入到 \(target.project.name)",
+                subtitle: "AudioConfig：\(layout.relativePath(layout.configDirectory))",
+                symbol: "waveform.badge.plus",
+                trailing: AnyView(
+                    Menu("统一设置目录") {
+                        ForEach(layout.destinations, id: \.self) { directory in
+                            Button(directoryName(directory)) {
+                                for index in requests.indices where target.conflicts[requests[index].source] == nil {
+                                    requests[index].directory = directory
+                                }
                             }
                         }
                     }
-                }.disabled(layout.destinations.count < 2 || !requests.contains { target.conflicts[$0.source] == nil })
+                    .disabled(layout.destinations.count < 2 || !requests.contains { target.conflicts[$0.source] == nil })
+                )
+            )
+            .help(target.project.rootURL.path)
+            HStack(spacing: 8) {
+                GlassStatusPill(text: "\(requests.count) 个文件", symbol: "doc.on.doc", color: .accentColor)
+                if target.unavailableCount > 0 {
+                    GlassStatusPill(text: "另有 \(target.unavailableCount) 项不可用", color: .orange)
+                }
+                Spacer()
             }
             List {
                 ForEach(requests) { request in
@@ -777,20 +871,26 @@ struct AudioImportSheet: View {
                             .buttonStyle(.borderless).help("移除此文件")
                     }
                 }
-            }.listStyle(.bordered(alternatesRowBackgrounds: true))
+            }
+            .listStyle(.bordered(alternatesRowBackgrounds: true))
+            .dectSoftScrollEdges(.vertical)
             HStack {
                 Text(target.conflicts.isEmpty ? "同名资源会保留，导入结果会列出原因。" : "同名文件默认跳过。替换会保留原路径和 Unity 配置。")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("取消", action: cancel).keyboardShortcut(.cancelAction)
+                Button("取消", action: cancel)
+                    .dectGlassButton(prominent: false)
+                    .keyboardShortcut(.cancelAction)
                 Button(hasReplacements ? "检查替换…" : "导入并生成配置") {
                     let skipped = requests.count - ready.count
                     if hasReplacements { confirmation = Submission(requests: ready, skippedCount: skipped) }
                     else { submit(ready, skipped) }
-                }.keyboardShortcut(.defaultAction)
-                    .disabled(!ready.contains { ProjectAudio.extensions.contains($0.source.pathExtension.lowercased()) })
+                }
+                .dectGlassButton(prominent: true)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!ready.contains { ProjectAudio.extensions.contains($0.source.pathExtension.lowercased()) })
             }
-        }.padding(20).frame(width: 700, height: 350)
+        }.padding(22).frame(width: 720, height: 380)
             .sheet(item: $confirmation) { proposal in
                 replacementConfirmation(proposal)
             }
@@ -824,28 +924,35 @@ struct AudioImportSheet: View {
     }
 
     private func replacementConfirmation(_ proposal: Submission) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("确认替换 \(proposal.replacements.count) 个音频", systemImage: "exclamationmark.triangle")
-                .font(.title3.bold())
-            Text("目标项目：\(target.project.name)").help(target.project.rootURL.path)
-            Text("替换会覆盖以下文件的音频内容，保留原路径、Unity .meta 和 AudioConfig。")
-                .font(.callout).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 14) {
+            GlassSheetHeader(
+                title: "确认替换 \(proposal.replacements.count) 个音频",
+                subtitle: "目标项目：\(target.project.name) · 替换会覆盖原音频，保留 Unity .meta 和 AudioConfig",
+                symbol: "exclamationmark.triangle.fill",
+                tint: .red
+            )
+            .help(target.project.rootURL.path)
             List(proposal.replacements) { request in
                 if let replacement = request.replacement {
                     Text(layout.relativePath(replacement.clip)).textSelection(.enabled)
                 }
-            }.listStyle(.bordered(alternatesRowBackgrounds: true))
+            }
+            .listStyle(.bordered(alternatesRowBackgrounds: true))
+            .dectSoftScrollEdges(.vertical)
             HStack {
                 let additions = proposal.requests.count - proposal.replacements.count
-                if additions > 0 { Text("同时导入 \(additions) 个其他文件").font(.caption).foregroundStyle(.secondary) }
+                if additions > 0 { GlassStatusPill(text: "同时导入 \(additions) 个其他文件") }
                 Spacer()
-                Button("返回") { confirmation = nil }.keyboardShortcut(.cancelAction)
+                Button("返回") { confirmation = nil }
+                    .dectGlassButton(prominent: false)
+                    .keyboardShortcut(.cancelAction)
                 Button("确认替换", role: .destructive) {
                     confirmation = nil
                     submit(proposal.requests, proposal.skippedCount)
                 }
+                .dectGlassButton(prominent: true, tint: .red)
             }
-        }.padding(20).frame(width: 570, height: 300)
+        }.padding(22).frame(width: 580, height: 320)
     }
 
     private func directoryName(_ url: URL) -> String {

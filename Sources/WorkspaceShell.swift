@@ -220,18 +220,40 @@ struct TableWorkspaceView: View {
     var body: some View {
         GeometryReader { geometry in
             HSplitView {
-                sidebar.frame(minWidth: 210, idealWidth: 240, maxWidth: 310, maxHeight: .infinity)
+                sidebar
+                    .frame(minWidth: 224, idealWidth: 256, maxWidth: 320, maxHeight: .infinity)
+                    .dectSidebarSurface(cornerRadius: 12)
+                    .padding(.trailing, 4)
                 VStack(spacing: 0) {
-                    HStack {
-                        Label("表格工作区", systemImage: "rectangle.split.3x1").font(.subheadline.weight(.medium))
-                        Spacer()
-                        Text("外部修改自动刷新").font(.caption).foregroundStyle(.secondary)
-                        Button { workspace.showsPeerPicker = true } label: { Label("添加表格", systemImage: "plus") }
-                        Toggle("多表并排", isOn: $workspace.split).toggleStyle(.switch).controlSize(.small)
-                    }.padding(12)
-                    Divider()
-                    tabBar
-                    Divider()
+                    HStack(spacing: 10) {
+                        tabBar
+                        Spacer(minLength: 8)
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.tertiary)
+                            Text("自动刷新")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(.quaternary.opacity(0.45), in: Capsule())
+                        .help("外部工具修改配置表后自动刷新")
+                        Button { workspace.showsPeerPicker = true } label: {
+                            Label("添加表格", systemImage: "plus")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .dectGlassButton(prominent: false)
+                        .controlSize(.small)
+                        Toggle("多表并排", isOn: $workspace.split)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .font(.system(size: 12))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(.bar)
+                    Divider().opacity(0.55)
                     if workspace.openIDs.isEmpty {
                         ContentUnavailableView("选择配置表", systemImage: "tablecells", description: Text("单击在工具内编辑，双击用默认表格应用打开。"))
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -239,11 +261,19 @@ struct TableWorkspaceView: View {
                         GeometryReader { area in
                             if workspace.split {
                                 ScrollView(.horizontal) {
-                                    HStack(spacing: 1) {
+                                    HStack(spacing: 8) {
                                         ForEach(workspace.openIDs, id: \.self) { id in
-                                            pane(id).frame(width: max(390, (area.size.width - CGFloat(workspace.openIDs.count - 1)) / CGFloat(max(1, workspace.openIDs.count))), height: max(1, area.size.height - 14))
+                                            pane(id)
+                                                .frame(width: max(400, (area.size.width - CGFloat(max(0, workspace.openIDs.count - 1)) * 8) / CGFloat(max(1, workspace.openIDs.count))), height: max(1, area.size.height - 12))
+                                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                                                )
                                         }
-                                    }.frame(height: max(1, area.size.height - 14)).background(Color(nsColor: .separatorColor))
+                                    }
+                                    .padding(.horizontal, 4)
+                                    .frame(height: max(1, area.size.height - 12))
                                 }.frame(width: area.size.width, height: area.size.height).clipped()
                             } else if let id = workspace.activeID {
                                 ZStack {
@@ -259,23 +289,30 @@ struct TableWorkspaceView: View {
                             }
                         }
                     }
-                }.frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            }.frame(width: geometry.size.width, height: geometry.size.height)
+                }
+                .dectContentSurface(cornerRadius: 12)
+                .padding(.leading, 4)
+                .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
         .task { prepare() }
         .onChange(of: projectID) { _, _ in prepare() }
         .onChange(of: catalog.tables.count) { _, _ in openInitial() }
         .popover(isPresented: $workspace.showsPeerPicker) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("添加到工作区").font(.headline)
+                GlassSheetHeader(title: "添加表格到工作区", subtitle: workspace.pickerProjectID.flatMap { id in projects.first { $0.id == id }?.name } ?? "全部项目", symbol: "plus.rectangle.on.rectangle")
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack {
+                    HStack(spacing: 6) {
                         Button("全部") { workspace.pickerProjectID = nil }
-                        ForEach(projects) { project in Button(project.name) { workspace.pickerProjectID = project.id } }
+                            .dectGlassButton(prominent: workspace.pickerProjectID == nil)
+                        ForEach(projects) { project in
+                            Button(project.name) { workspace.pickerProjectID = project.id }
+                                .dectGlassButton(prominent: workspace.pickerProjectID == project.id)
+                        }
                     }.controlSize(.small)
                 }
-                Text(workspace.pickerProjectID.flatMap { id in projects.first { $0.id == id }?.name } ?? "全部项目").font(.caption).foregroundStyle(.secondary)
-                TextField("搜索表名或路径", text: $workspace.peerSearch).textFieldStyle(.roundedBorder)
+                GlassSearchField(placeholder: "搜索表名或路径", text: $workspace.peerSearch)
                 List {
                     ForEach(catalog.tables.filter {
                         (workspace.pickerProjectID == nil || $0.projectID == workspace.pickerProjectID)
@@ -284,71 +321,151 @@ struct TableWorkspaceView: View {
                         Button {
                             workspace.open(table); workspace.showsPeerPicker = false
                         } label: {
-                            VStack(alignment: .leading) {
-                                Text(table.name); Text("\(table.projectDisplayPath) · \(table.relativeDataPath)").font(.caption).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(table.name).font(.system(size: 12.5, weight: .medium))
+                                Text("\(table.projectDisplayPath) · \(table.relativeDataPath)").font(.caption).foregroundStyle(.secondary)
                             }
+                            .padding(.vertical, 2)
                         }.buttonStyle(.plain)
                     }
                 }
-                Button("从文件选择…") {
-                    let panel = NSOpenPanel()
-                    panel.allowedContentTypes = [UTType(filenameExtension: "xlsx") ?? .data]
-                    panel.allowsMultipleSelection = true
-                    if panel.runModal() == .OK { for url in panel.urls { workspace.openFile(url, label: url.deletingLastPathComponent().lastPathComponent) }; workspace.showsPeerPicker = false }
+                .listStyle(.inset)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                HStack {
+                    Spacer()
+                    Button {
+                        let panel = NSOpenPanel()
+                        panel.allowedContentTypes = [UTType(filenameExtension: "xlsx") ?? .data]
+                        panel.allowsMultipleSelection = true
+                        if panel.runModal() == .OK { for url in panel.urls { workspace.openFile(url, label: url.deletingLastPathComponent().lastPathComponent) }; workspace.showsPeerPicker = false }
+                    } label: {
+                        Label("从本机文件选择…", systemImage: "folder")
+                    }
+                    .dectGlassButton(prominent: false)
+                    .controlSize(.small)
                 }
-            }.padding(16).frame(width: 450, height: 480)
+            }.padding(16).frame(width: 460, height: 500)
         }
     }
     private var sidebar: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("配置表").font(.headline)
-                Text("\(visibleTables.count)").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text("配置表")
+                    .font(.system(size: 13.5, weight: .semibold))
+                GlassStatusPill(text: "\(visibleTables.count)")
                 Spacer()
-                Button { workspace.onlyFavorites.toggle() } label: { Image(systemName: workspace.onlyFavorites ? "star.fill" : "star") }.help("只看收藏")
-                Button { catalog.refresh(available: projects) } label: { Image(systemName: "arrow.clockwise") }.disabled(catalog.isLoading)
-            }.padding(12)
-            TextField("搜索表名或路径", text: $catalog.searchText).textFieldStyle(.roundedBorder).padding(.horizontal, 10).padding(.bottom, 8)
+                Button { workspace.onlyFavorites.toggle() } label: {
+                    Image(systemName: workspace.onlyFavorites ? "star.fill" : "star")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(workspace.onlyFavorites ? Color.orange : Color.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(workspace.onlyFavorites ? Color.orange.opacity(0.14) : Color.clear, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("只看收藏")
+                Button { catalog.refresh(available: projects) } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .disabled(catalog.isLoading)
+                .help("刷新配置表列表")
+            }
+            .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 8)
+            GlassSearchField(placeholder: "搜索表名或路径", text: $catalog.searchText)
+                .padding(.horizontal, 10).padding(.bottom, 8)
             List(selection: Binding(get: { catalog.selectedTableID }, set: { id in
                 catalog.selectTable(id, available: projects)
                 if let table = catalog.selectedTable { workspace.preview(table) }
             })) {
                 ForEach(visibleTables) { table in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(table.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                            if table.relativeDataPath != table.name { Text(table.relativeDataPath).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+                    HStack(spacing: 8) {
+                        Image(systemName: "tablecells")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(catalog.selectedTableID == table.id ? Color.accentColor : Color.secondary.opacity(0.75))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(table.name).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                            if table.relativeDataPath != table.name {
+                                Text(table.relativeDataPath).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                            }
                         }
                         Spacer(minLength: 2)
-                        if workspace.favorites.contains(table.id) { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.orange) }
-                    }.padding(.vertical, 5).contentShape(Rectangle()).tag(table.id)
-                        .simultaneousGesture(TapGesture(count: 1).onEnded { workspace.preview(table) })
-                        .simultaneousGesture(TapGesture(count: 2).onEnded { NSWorkspace.shared.open(table.fileURL) })
-                        .contextMenu {
-                            Button(workspace.favorites.contains(table.id) ? "取消收藏" : "收藏") { workspace.toggleFavorite(table.id) }
-                            Button("在工具内打开") { workspace.open(table) }
-                            Button("外部打开") { NSWorkspace.shared.open(table.fileURL) }
-                            Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([table.fileURL]) }
+                        if workspace.favorites.contains(table.id) {
+                            Image(systemName: "star.fill").font(.system(size: 10)).foregroundStyle(.orange)
                         }
+                    }
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                    .tag(table.id)
+                    .simultaneousGesture(TapGesture(count: 1).onEnded { workspace.preview(table) })
+                    .simultaneousGesture(TapGesture(count: 2).onEnded { NSWorkspace.shared.open(table.fileURL) })
+                    .contextMenu {
+                        Button(workspace.favorites.contains(table.id) ? "取消收藏" : "收藏") { workspace.toggleFavorite(table.id) }
+                        Button("在工具内打开") { workspace.open(table) }
+                        Button("外部打开") { NSWorkspace.shared.open(table.fileURL) }
+                        Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([table.fileURL]) }
+                    }
                 }
-            }.listStyle(.plain).scrollContentBackground(.hidden).background(Color(nsColor: .textBackgroundColor)).frame(maxHeight: .infinity)
-            Text("单击编辑 · 双击外部打开 · 右键收藏").font(.caption2).foregroundStyle(.secondary).padding(10)
-        }.background(Color(nsColor: .textBackgroundColor))
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .dectSoftScrollEdges(.vertical)
+            .frame(maxHeight: .infinity)
+            HStack {
+                Text("单击编辑 · 双击外部打开 · 右键收藏")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 7)
+        }
     }
     private var tabBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 ForEach(workspace.openIDs, id: \.self) { id in
+                    let isActive = workspace.activeID == id
+                    let isDirty = workspace.editor(id)?.hasPendingChanges == true
                     HStack(spacing: 6) {
                         Button { workspace.activate(id) } label: {
-                            Text("\(workspace.table(id)?.projectDisplayPath ?? "") · \(workspace.table(id)?.name ?? "")\(workspace.editor(id)?.hasPendingChanges == true ? " ●" : "")")
-                                .font(.caption).lineLimit(1)
+                            HStack(spacing: 5) {
+                                if isDirty {
+                                    Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                }
+                                Text(workspace.table(id)?.name ?? "")
+                                    .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                                    .lineLimit(1)
+                                if workspace.split, let proj = workspace.table(id)?.projectDisplayPath {
+                                    Text(proj).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
                         }.buttonStyle(.plain)
-                        Button { workspace.close(id) } label: { Image(systemName: "xmark").font(.caption2) }.buttonStyle(.plain).help("关闭此表")
-                    }.padding(8).background(workspace.activeID == id ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                        Button { workspace.close(id) } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 15, height: 15)
+                                .background(Color.primary.opacity(0.06), in: Circle())
+                        }.buttonStyle(.plain).help("关闭此表")
+                    }
+                    .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, 5)
+                    .background {
+                        if isActive {
+                            Capsule()
+                                .fill(Color.accentColor.opacity(0.14))
+                                .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 0.75))
+                        } else {
+                            Capsule()
+                                .fill(Color.primary.opacity(0.045))
+                                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6))
+                        }
+                    }
                 }
-            }.padding(8)
-        }.frame(height: workspace.openIDs.isEmpty ? 0 : 45)
+            }
+            .padding(.vertical, 1)
+        }
+        .frame(height: workspace.openIDs.isEmpty ? 0 : 28)
     }
     @ViewBuilder private func pane(_ id: String) -> some View {
         if let editor = workspace.editor(id), let table = workspace.table(id) {
@@ -515,7 +632,6 @@ struct WorkspaceRootView: View {
     @State private var audioDropTargeted = false
     @State private var projectCapabilities = ProjectCapabilities()
     @AppStorage("workspaceSection") private var section = "tables"
-    private let exportButtonHeight: CGFloat = 30
     private struct LocalInventory: Equatable {
         let projects: [URL]
         let ready: Bool
@@ -538,15 +654,145 @@ struct WorkspaceRootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                Label("表格工具", systemImage: "square.grid.3x3.fill").font(.headline).foregroundStyle(.tint)
-                WorkspaceSectionPicker(selection: $section, cloudSelected: cloud.selectedProject != nil, scheduleAvailable: scheduleAvailable)
-                    .frame(width: scheduleAvailable ? 554 : 465, height: 24)
-                Spacer()
+            // Slim translucent Local / Cloud Project Ribbon directly beneath unified Liquid Glass toolbar
+            WorkspaceProjectSplit(local: localProjectBar, cloud: cloudProjectBar)
+                .padding(.horizontal, 14)
+                .padding(.top, 4)
+                .padding(.bottom, 8)
+
+            // Main Floating Workspace Stage
+            Group {
+                if cloud.selectedProject != nil {
+                    GitLabCloudWorkspace(cloud: cloud, section: section, localProjects: exporter.projects, localSelection: exporter.selectedID)
+                } else {
+                    localWorkspace
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            // Sleek macOS Translucent Footer Status Strip
+            HStack(spacing: 8) {
+                if let project = cloud.selectedProject {
+                    Image(systemName: "cloud.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Text(project.pathWithNamespace)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                    Spacer()
+                    GlassStatusPill(text: "GitLab · 只读", symbol: "lock.fill", color: .secondary)
+                } else {
+                    Circle()
+                        .fill(exporter.state.color)
+                        .frame(width: 7, height: 7)
+                        .shadow(color: exporter.state.color.opacity(0.45), radius: 3)
+                    Text(exporter.state.description)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    if exporter.isExporting {
+                        Button("查看日志") {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { section = "export" }
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11.5, weight: .medium))
+                    }
+                    Spacer()
+                    if let path = exporter.selectedProject?.displayPath {
+                        Text(path)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text("请选择工程")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    Text("⌘↩ 导表")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 28)
+        }
+        .background {
+            MacOSVibrantBackdrop(material: .underWindowBackground, blendingMode: .behindWindow)
+                .ignoresSafeArea()
+        }
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                HStack(spacing: 7) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.16))
+                        Image(systemName: "square.grid.3x3.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(.tint)
+                    }
+                    .frame(width: 24, height: 24)
+                    Text("表格工具")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+                .padding(.horizontal, 4)
+            }
+            .dectToolbarNoSharedBackground()
+
+            ToolbarItem(placement: .principal) {
+                LiquidGlassSectionSwitcher(
+                    selection: $section,
+                    cloudSelected: cloud.selectedProject != nil,
+                    scheduleAvailable: scheduleAvailable
+                )
+            }
+            .dectToolbarNoSharedBackground()
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                let frameworkAvailable = projectCapabilities.frameworkAvailable
+                if cloud.selectedProject != nil || projectCapabilities.hasFrameworkTables {
+                    Button {
+                        if let project = exporter.selectedProject { runExport(project, kind: .framework) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text(exporter.isExporting && exporter.activeExportKind == .framework ? "框架导出中…" : "导出框架表")
+                                .font(.system(size: 12, weight: .medium))
+                                .fixedSize()
+                        }
+                        .padding(.horizontal, 4)
+                    }
+                    .dectGlassButton(prominent: false)
+                    .disabled(cloud.selectedProject != nil || exporter.isExporting || language.isBusy || workspace.isBusy || !frameworkAvailable)
+                    .help(cloud.selectedProject != nil ? "GitLab 项目只读" : (frameworkAvailable
+                        ? "使用当前项目的 gen_framework.sh 导出框架 Excel 配置表"
+                        : "发现框架表，但缺少有效的 gen_framework.sh、luban_framework.conf 或框架数据目录"))
+                }
+
+                Button { exportCurrent() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text(exporter.isExporting ? "导表中…" : "导表")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 6)
+                }
+                .dectGlassButton(prominent: true, tint: .accentColor)
+                .disabled(cloud.selectedProject != nil || exporter.selectedProject == nil || exporter.isExporting || language.isBusy || workspace.isBusy || schedule.isWriting)
+                .keyboardShortcut(.return, modifiers: .command)
+
                 Menu {
                     Button("选择 Project 目录…") { exporter.chooseScanRoot() }
                     Button("重新扫描工程") { exporter.scan() }
                     Button("管理项目…") { exporter.showsProjectManagement = true }.disabled(exporter.projects.isEmpty)
+                    Divider()
                     if cloud.user == nil {
                         Button("登录公司 GitLab…") { cloud.showsLogin = true }
                     } else {
@@ -555,66 +801,31 @@ struct WorkspaceRootView: View {
                     }
                     Button("翻译 API 设置…") { language.showsTranslationSettings = true }.disabled(cloud.selectedProject != nil)
                     Divider()
-                    Text("版本 \(AppUpdater.currentVersion)")
+                    Text("版本 \(AppUpdater.currentVersion) · Build \(AppUpdater.currentBuild)")
                     Button("版本与更新说明…") { updater.showsPanel = true; Task { await updater.check() } }
                     Button("检查更新…") { Task { await updater.check() } }
-                } label: { Label("工具设置", systemImage: "gearshape").labelStyle(.iconOnly) }
-                    .menuIndicator(.hidden).fixedSize().help("工具设置").disabled(projectActionsDisabled)
-                HStack(spacing: 8) {
-                    Button { exportCurrent() } label: {
-                        Label(exporter.isExporting ? "正在导表…" : "导表", systemImage: "play.fill")
-                    }.buttonStyle(.borderedProminent).disabled(cloud.selectedProject != nil || exporter.selectedProject == nil || exporter.isExporting || language.isBusy || workspace.isBusy || schedule.isWriting)
-                        .controlSize(.regular).frame(height: exportButtonHeight)
-                        .keyboardShortcut(.return, modifiers: .command)
-                    let frameworkAvailable = projectCapabilities.frameworkAvailable
-                    if cloud.selectedProject != nil || projectCapabilities.hasFrameworkTables {
-                        Button { if let project = exporter.selectedProject { runExport(project, kind: .framework) } } label: {
-                            Label(exporter.isExporting && exporter.activeExportKind == .framework ? "正在导出框架表…" : "导出框架表", systemImage: "square.stack.3d.up")
-                        }
-                        .buttonStyle(.bordered).controlSize(.regular)
-                        .frame(height: exportButtonHeight)
-                        .disabled(cloud.selectedProject != nil || exporter.isExporting || language.isBusy || workspace.isBusy || !frameworkAvailable)
-                        .help(cloud.selectedProject != nil ? "GitLab 项目只读" : (frameworkAvailable
-                            ? "使用当前项目的 gen_framework.sh 导出框架 Excel 配置表"
-                            : "发现框架表，但缺少有效的 gen_framework.sh、luban_framework.conf 或框架数据目录"))
-                    }
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13, weight: .medium))
                 }
-            }.frame(height: 32).padding(.horizontal, 18).padding(.vertical, 12)
-            WorkspaceProjectSplit(local: localProjectBar, cloud: cloudProjectBar)
-                .padding(.horizontal, 18).padding(.bottom, 10)
-            Divider()
-            Group {
-                if cloud.selectedProject != nil {
-                    GitLabCloudWorkspace(cloud: cloud, section: section, localProjects: exporter.projects, localSelection: exporter.selectedID)
-                } else {
-                    localWorkspace
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            Divider()
-            HStack {
-                if let project = cloud.selectedProject {
-                    Label(project.pathWithNamespace, systemImage: "cloud").lineLimit(1)
-                    Spacer()
-                    Text("GitLab · 只读").foregroundStyle(.secondary)
-                } else {
-                    Circle().fill(exporter.state.color).frame(width: 6, height: 6)
-                    Text(exporter.state.description)
-                    if exporter.isExporting { Button("查看日志") { section = "export" }.buttonStyle(.link) }
-                    Spacer()
-                    Text(exporter.selectedProject?.displayPath ?? "请选择工程").foregroundStyle(.secondary)
-                    Text("·  ⌘↩ 导表").foregroundStyle(.tertiary)
-                }
-            }.font(.caption).padding(.horizontal, 18).padding(.vertical, 8)
+                .menuIndicator(.hidden)
+                .help("工具设置")
+                .disabled(projectActionsDisabled)
+            }
         }
-        .frame(minWidth: 1120, minHeight: 700)
+        .frame(minWidth: 1140, minHeight: 720)
         .overlay {
             if cloud.selectedProject == nil, section == "audio", audioDropTargeted, audio.canQueueImport {
-                Rectangle().strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.accentColor, lineWidth: 2.5)
+                    .padding(6)
+                    .allowsHitTesting(false)
             }
         }
         .onDrop(of: cloud.selectedProject == nil && section == "audio" && audio.canQueueImport ? [UTType.fileURL] : [],
                 isTargeted: $audioDropTargeted, perform: acceptAudioDrop)
         .background(WorkspaceCloseBehavior())
+        .background(MacOSWindowGlassConfigurator())
         .sheet(isPresented: $updater.showsPanel,
                onDismiss: { updater.updatePanelDidDismiss() }) {
             AppUpdatePanel(updater: updater).interactiveDismissDisabled(updater.busy)
@@ -775,7 +986,7 @@ struct WorkspaceRootView: View {
     }
 
     private func selectCloudProject(_ project: GitLabRepository) {
-        if !WorkspaceSectionPicker.cloudSections.contains(section) { section = "tables" }
+        if !LiquidGlassSectionSwitcher.cloudSections.contains(section) { section = "tables" }
         if cloud.selectedProject?.id != project.id { cloud.select(project) }
     }
 
@@ -929,16 +1140,18 @@ private struct WorkspaceProjectSplit<Local: View, Cloud: View>: View {
                 handle(layout, start: start)
                 cloud.frame(width: layout.paneSpace - localWidth, alignment: .leading).clipped()
             }.frame(maxHeight: .infinity)
-        }.frame(height: 44)
+        }.frame(height: 38)
+            .padding(.horizontal, 8)
+            .dectGlassRect(.clear, cornerRadius: 11)
     }
 
     private func handle(_ layout: WorkspaceProjectSplitLayout, start: CGFloat) -> some View {
         let active = hovering || dragOffset != nil
         return Capsule()
-            .fill(active ? Color.accentColor : Color.secondary.opacity(0.42))
-            .frame(width: 3, height: 25)
-            .frame(width: WorkspaceProjectSplitLayout.handleWidth, height: 38)
-            .background(active ? Color.accentColor.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 5))
+            .fill(active ? Color.accentColor : Color.primary.opacity(0.18))
+            .frame(width: 3, height: 20)
+            .frame(width: WorkspaceProjectSplitLayout.handleWidth, height: 30)
+            .background(active ? Color.accentColor.opacity(0.12) : .clear, in: Capsule())
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
                 .updating($dragOffset) { value, offset, _ in offset = value.translation.width }
@@ -984,74 +1197,28 @@ private struct WorkspaceProjectTab<Icon: View>: View {
     let name: String
     let selected: Bool
     @ViewBuilder let icon: () -> Icon
+    @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 5) {
             icon()
             Text(name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 155)
-        }.font(.system(size: 12, weight: selected ? .semibold : .regular))
-            .padding(.horizontal, 9).frame(height: 34)
-            .background(selected ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-    }
-}
-
-private struct WorkspaceSectionPicker: NSViewRepresentable {
-    @Binding var selection: String
-    let cloudSelected: Bool
-    let scheduleAvailable: Bool
-
-    static let baseSections = ["tables", "compare", "language", "audio", "export"]
-    static let scheduleSections = ["tables", "schedule", "compare", "language", "audio", "export"]
-    static let baseLabels = ["配置表", "表格对比", "多语言", "音频", "导表日志"]
-    static let scheduleLabels = ["配置表", "活动排期", "表格对比", "多语言", "音频", "导表日志"]
-    static let cloudSections: Set<String> = ["tables", "compare", "audio"]
-
-    private var activeSections: [String] { scheduleAvailable ? Self.scheduleSections : Self.baseSections }
-    private var activeLabels: [String] { scheduleAvailable ? Self.scheduleLabels : Self.baseLabels }
-
-    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection, sections: activeSections) }
-
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl(labels: activeLabels,
-                                         trackingMode: .selectOne, target: context.coordinator,
-                                         action: #selector(Coordinator.selectSegment(_:)))
-        for index in activeSections.indices { control.setWidth(89, forSegment: index) }
-        control.setAccessibilityLabel("工作区")
-        return control
-    }
-
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        let sections = activeSections
-        let labels = activeLabels
-        context.coordinator.selection = $selection
-        context.coordinator.sections = sections
-        if control.segmentCount != sections.count {
-            control.segmentCount = sections.count
-            for (index, label) in labels.enumerated() {
-                control.setLabel(label, forSegment: index)
-                control.setWidth(89, forSegment: index)
+        }
+        .font(.system(size: 12, weight: selected ? .semibold : .regular))
+        .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(hovering ? 1 : 0.85))
+        .padding(.horizontal, 10).frame(height: 28)
+        .background {
+            if selected {
+                Capsule()
+                    .fill(Color.accentColor.opacity(0.15))
+                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.30), lineWidth: 0.75))
+            } else if hovering {
+                Capsule().fill(Color.primary.opacity(0.06))
             }
         }
-        for (index, section) in sections.enumerated() {
-            control.setEnabled(!cloudSelected || Self.cloudSections.contains(section), forSegment: index)
-        }
-        control.selectedSegment = sections.firstIndex(of: selection) ?? 0
-    }
-
-    final class Coordinator: NSObject {
-        var selection: Binding<String>
-        var sections: [String]
-        init(selection: Binding<String>, sections: [String]) {
-            self.selection = selection
-            self.sections = sections
-        }
-
-        @objc func selectSegment(_ sender: NSSegmentedControl) {
-            guard sections.indices.contains(sender.selectedSegment),
-                  sender.isEnabled(forSegment: sender.selectedSegment) else { return }
-            selection.wrappedValue = sections[sender.selectedSegment]
-        }
+        .contentShape(Capsule())
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
 
@@ -1114,32 +1281,46 @@ struct ExportLogWorkspace: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("导表日志").font(.headline)
+            HStack(spacing: 10) {
+                Label("导表日志", systemImage: "terminal")
+                    .font(.system(size: 14, weight: .semibold))
+                    .symbolRenderingMode(.hierarchical)
                 Spacer()
-                Toggle("跟随最新输出", isOn: $model.followsOutput).toggleStyle(.checkbox)
-                Button("复制日志") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(model.log, forType: .string) }.disabled(model.log.isEmpty)
-                Button("清空") { model.clearLog() }.disabled(model.isExporting || model.log.isEmpty)
-                if model.isExporting { Button("停止导表", role: .destructive) { model.stopExport() } }
-            }.padding(16)
+                Toggle("跟随最新输出", isOn: $model.followsOutput)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 12))
+                Button("复制日志") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(model.log, forType: .string) }
+                    .dectGlassButton(prominent: false)
+                    .controlSize(.small)
+                    .disabled(model.log.isEmpty)
+                Button("清空") { model.clearLog() }
+                    .dectGlassButton(prominent: false)
+                    .controlSize(.small)
+                    .disabled(model.isExporting || model.log.isEmpty)
+                if model.isExporting {
+                    Button("停止导表", role: .destructive) { model.stopExport() }
+                        .dectGlassButton(prominent: true, tint: .red)
+                        .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .background(.bar)
             let targets = detectedErrorTargets
             if !targets.isEmpty, let onOpenTable {
-                Divider()
+                Divider().opacity(0.5)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        Label("报错表直达", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.red)
+                        GlassStatusPill(text: "报错表直达", symbol: "exclamationmark.triangle.fill", color: .red)
                         ForEach(targets) { target in
                             Button {
                                 onOpenTable(target.fileURL, target.row)
                             } label: {
                                 Label(target.label, systemImage: "arrow.right.doc.on.clipboard")
-                                    .font(.caption)
+                                    .font(.system(size: 11.5, weight: .medium))
                             }
-                            .buttonStyle(.bordered)
+                            .dectGlassButton(prominent: false, tint: .red)
                             .controlSize(.small)
-                            .tint(.red)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -1147,15 +1328,21 @@ struct ExportLogWorkspace: View {
                 }
                 .background(Color.red.opacity(0.06))
             }
-            Divider()
+            Divider().opacity(0.55)
             ScrollViewReader { proxy in
                 ScrollView {
                     Text(model.log.isEmpty ? "点击右上角“导表”开始。脚本输出和报错会显示在这里。" : model.log)
-                        .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(model.log.isEmpty ? .secondary : .primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(16)
                     Color.clear.frame(height: 1).id("tail")
-                }.onChange(of: model.log) { _, _ in if model.followsOutput { proxy.scrollTo("tail", anchor: .bottom) } }
-            }.background(Color(nsColor: .textBackgroundColor))
+                }
+                .dectSoftScrollEdges(.vertical)
+                .onChange(of: model.log) { _, _ in if model.followsOutput { proxy.scrollTo("tail", anchor: .bottom) } }
+            }
         }
+        .dectContentSurface(cornerRadius: 12)
     }
 }

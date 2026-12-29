@@ -1203,20 +1203,23 @@ struct ActivityScheduleWorkspaceView: View {
                     ganttBoard(proj)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     if model.showInspector, let item = model.selectedItem {
-                        Divider()
+                        Divider().opacity(0.55)
                         ScheduleInspectorPanel(
                             item: item,
                             selectedOccurrence: model.selectedOccurrence,
                             model: model,
                             openTableFile: openTableFile
                         )
-                        .frame(width: 272)
+                        .frame(width: 288)
                         .frame(maxHeight: .infinity)
-                        .background(Color(nsColor: .windowBackgroundColor))
+                        .background {
+                            MacOSVibrantBackdrop(material: .sidebar, blendingMode: .withinWindow)
+                        }
                     }
                 }
             }
         }
+        .dectContentSurface(cornerRadius: 12)
         .task(id: project?.id) {
             model.load(project: project)
         }
@@ -1264,14 +1267,17 @@ struct ActivityScheduleWorkspaceView: View {
                 }
 
                 // Date navigation
-                HStack(spacing: 4) {
-                    Button { model.windowStart = model.windowStart.addingDays(-28) } label: {
-                        Image(systemName: "chevron.left")
-                    }.help("前移 4 周")
-                    Button("今天") { model.windowStart = ScheduleDay.today.addingDays(-30) }
-                    Button { model.windowStart = model.windowStart.addingDays(28) } label: {
-                        Image(systemName: "chevron.right")
-                    }.help("后移 4 周")
+                DECTGlassContainer(spacing: 4) {
+                    HStack(spacing: 4) {
+                        Button { model.windowStart = model.windowStart.addingDays(-28) } label: {
+                            Image(systemName: "chevron.left")
+                        }.dectGlassButton(prominent: false).help("前移 4 周")
+                        Button("今天") { model.windowStart = ScheduleDay.today.addingDays(-30) }
+                            .dectGlassButton(prominent: false)
+                        Button { model.windowStart = model.windowStart.addingDays(28) } label: {
+                            Image(systemName: "chevron.right")
+                        }.dectGlassButton(prominent: false).help("后移 4 周")
+                    }
                 }
 
                 // Window range presets
@@ -1292,65 +1298,72 @@ struct ActivityScheduleWorkspaceView: View {
 
                 Spacer(minLength: 8)
 
-                // Undo / Redo / Reload
-                HStack(spacing: 4) {
-                    Button { model.undo() } label: { Image(systemName: "arrow.uturn.backward") }
-                        .disabled(!model.canUndo).keyboardShortcut("z", modifiers: .command).help("撤销 (⌘Z)")
-                    Button { model.redo() } label: { Image(systemName: "arrow.uturn.forward") }
-                        .disabled(!model.canRedo).keyboardShortcut("z", modifiers: [.command, .shift]).help("重做 (⇧⌘Z)")
-                    Button { model.reloadCurrentVariant() } label: { Image(systemName: "arrow.clockwise") }
-                        .disabled(model.isLoading || model.isWriting).help("从磁盘重新读取排期表")
-                }
+                // Undo / Redo / Reload + Actions in Liquid Glass cluster
+                DECTGlassContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 3) {
+                            Button { model.undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                                .dectGlassButton(prominent: false)
+                                .disabled(!model.canUndo).keyboardShortcut("z", modifiers: .command).help("撤销 (⌘Z)")
+                            Button { model.redo() } label: { Image(systemName: "arrow.uturn.forward") }
+                                .dectGlassButton(prominent: false)
+                                .disabled(!model.canRedo).keyboardShortcut("z", modifiers: [.command, .shift]).help("重做 (⇧⌘Z)")
+                            Button { model.reloadCurrentVariant() } label: { Image(systemName: "arrow.clockwise") }
+                                .dectGlassButton(prominent: false)
+                                .disabled(model.isLoading || model.isWriting).help("从磁盘重新读取排期表")
+                        }
 
-                Button {
-                    model.addPresetStartDay = max(ScheduleDay.today, model.windowStart.addingDays(14))
-                    model.showsAddSheet = true
-                } label: {
-                    Label("新增排期", systemImage: "plus")
-                }
+                        Button {
+                            model.addPresetStartDay = max(ScheduleDay.today, model.windowStart.addingDays(14))
+                            model.showsAddSheet = true
+                        } label: {
+                            Label("新增排期", systemImage: "plus")
+                        }
+                        .dectGlassButton(prominent: false)
 
-                Menu {
-                    Button { model.exportPNG(chunkedPoster: true) } label: { Label("导出排期海报图 (PNG，自动分段)…", systemImage: "photo.on.rectangle") }
-                    Button { model.exportPNG(chunkedPoster: false) } label: { Label("导出单行全景长图 (PNG)…", systemImage: "photo") }
-                    Divider()
-                    Button { model.exportCSV() } label: { Label("导出排期明细表 (CSV)…", systemImage: "tablecells") }
-                } label: {
-                    Label("导出", systemImage: "square.and.arrow.up")
-                }
-                .disabled(model.projection.lanes.isEmpty)
-                .help("导出适合飞书评审的自动分段高清排期海报、单行全景长图或 CSV 明细")
+                        Menu {
+                            Button { model.exportPNG(chunkedPoster: true) } label: { Label("导出排期海报图 (PNG，自动分段)…", systemImage: "photo.on.rectangle") }
+                            Button { model.exportPNG(chunkedPoster: false) } label: { Label("导出单行全景长图 (PNG)…", systemImage: "photo") }
+                            Divider()
+                            Button { model.exportCSV() } label: { Label("导出排期明细表 (CSV)…", systemImage: "tablecells") }
+                        } label: {
+                            Label("导出", systemImage: "square.and.arrow.up")
+                        }
+                        .disabled(model.projection.lanes.isEmpty)
+                        .help("导出适合飞书评审的自动分段高清排期海报、单行全景长图或 CSV 明细")
 
-                if model.hasPendingChanges {
-                    Button("放弃") { model.discardChanges() }
-                        .disabled(model.isWriting)
-                }
+                        if model.hasPendingChanges {
+                            Button("放弃") { model.discardChanges() }
+                                .dectGlassButton(prominent: false)
+                                .disabled(model.isWriting)
+                        }
 
-                Button {
-                    model.save()
-                } label: {
-                    if model.isWriting {
-                        Label("写回中…", systemImage: "square.and.arrow.down")
-                    } else if model.hasPendingChanges {
-                        Label("写回表 (\(model.pendingSummaryText))", systemImage: "square.and.arrow.down.fill")
-                    } else {
-                        Label("写回配置表", systemImage: "square.and.arrow.down")
+                        Button {
+                            model.save()
+                        } label: {
+                            if model.isWriting {
+                                Label("写回中…", systemImage: "square.and.arrow.down")
+                            } else if model.hasPendingChanges {
+                                Label("写回表 (\(model.pendingSummaryText))", systemImage: "square.and.arrow.down.fill")
+                            } else {
+                                Label("写回配置表", systemImage: "square.and.arrow.down")
+                            }
+                        }
+                        .dectGlassButton(prominent: true, tint: model.hasPendingChanges ? .orange : .accentColor)
+                        .disabled(!model.hasPendingChanges || model.isWriting)
+                        .keyboardShortcut("s", modifiers: .command)
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(model.hasPendingChanges ? .orange : .accentColor)
-                .disabled(!model.hasPendingChanges || model.isWriting)
-                .keyboardShortcut("s", modifiers: .command)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 7)
+            .padding(.vertical, 8)
 
-            Divider().opacity(0.65)
+            Divider().opacity(0.45)
 
             // Row 2: Search, Display Toggles & Shield Manager
             HStack(spacing: 12) {
-                TextField("筛选活动名 / ID", text: $model.searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 150)
+                GlassSearchField(placeholder: "筛选活动名 / ID", text: $model.searchText)
+                    .frame(width: 176)
 
                 Toggle("仅看本窗口", isOn: $model.hideOutsideWindow).toggleStyle(.checkbox)
                     .help("隐藏在当前时间窗口内无排期的轨道（搜索时自动显示匹配项）")
@@ -1371,17 +1384,17 @@ struct ActivityScheduleWorkspaceView: View {
                     let count = model.shieldedItemsCount
                     Label(count > 0 ? "屏蔽管理 (\(count))" : "屏蔽管理", systemImage: count > 0 ? "eye.slash.fill" : "eye.slash")
                 }
-                .tint(model.shieldedItemsCount > 0 ? .orange : .secondary)
+                .dectGlassButton(prominent: false, tint: model.shieldedItemsCount > 0 ? .orange : nil)
                 .popover(isPresented: $model.showsShieldPopover, arrowEdge: .bottom) {
                     ShieldManagerPopover(model: model)
                 }
                 .help("勾选屏蔽已停用或暂不关注的活动（仅本地隐藏，不改配置表）")
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 6)
+            .padding(.vertical, 7)
         }
         .controlSize(.small)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .background(.bar)
     }
 
     private func banner(text: String, color: Color, icon: String, dismiss: @escaping () -> Void) -> some View {
@@ -1423,14 +1436,13 @@ struct ActivityScheduleWorkspaceView: View {
                             .font(.system(size: 11, weight: .medium))
                     }
                     .controlSize(.small)
-                    .buttonStyle(.bordered)
-                    .tint(model.hasCustomLaneOrder ? .orange : .secondary)
+                    .dectGlassButton(prominent: false, tint: model.hasCustomLaneOrder ? .orange : nil)
                     .disabled(!model.hasCustomLaneOrder)
                     .help("一键按配置表原始 ID 恢复默认上下排序（排序本身不会修改表内 ID）")
                 }
                 .padding(.horizontal, 10)
                 .frame(width: sidebarWidth, height: headerHeight)
-                .background(Color(nsColor: .controlBackgroundColor))
+                .background(.bar)
 
                 Divider()
 
@@ -1971,37 +1983,35 @@ private struct ShieldManagerPopover: View {
         let retired = filteredItems.filter { $0.isRetired(asOf: today) }
         let active = filteredItems.filter { !$0.isRetired(asOf: today) }
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("活动屏蔽管理（勾选即隐藏）")
-                    .font(.system(size: 13.5, weight: .bold))
-                Spacer()
-                Text("仅本地生效，不改表")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
+        VStack(alignment: .leading, spacing: 12) {
+            GlassSheetHeader(
+                title: "活动屏蔽管理",
+                subtitle: "勾选即隐藏 · 仅本地生效，不修改配置表",
+                symbol: "eye.slash.fill",
+                tint: .orange
+            )
 
-            TextField("搜索活动名或 ID…", text: $filterText)
-                .textFieldStyle(.roundedBorder)
-                .controlSize(.small)
+            GlassSearchField(placeholder: "搜索活动名或 ID…", text: $filterText)
 
             HStack(spacing: 8) {
-                Button("一键屏蔽全部已停用 (\(model.retiredItemsCount))") {
+                Button("一键屏蔽已停用 (\(model.retiredItemsCount))") {
                     model.shieldAllRetired()
                 }
+                .dectGlassButton(prominent: false, tint: .orange)
                 .controlSize(.small)
                 .disabled(model.retiredItemsCount == 0)
 
                 Spacer()
 
-                Button("全部恢复显示") {
+                Button("全部恢复") {
                     model.unshieldAll()
                 }
+                .dectGlassButton(prominent: false)
                 .controlSize(.small)
                 .disabled(model.shieldedItemsCount == 0)
             }
 
-            Divider()
+            Divider().opacity(0.5)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -2026,10 +2036,11 @@ private struct ShieldManagerPopover: View {
                 }
                 .padding(.vertical, 2)
             }
+            .dectSoftScrollEdges(.vertical)
             .frame(maxHeight: 340)
         }
-        .padding(14)
-        .frame(width: 340)
+        .padding(16)
+        .frame(width: 360)
     }
 
     private func shieldRow(_ item: ScheduleItem, isRetired: Bool) -> some View {
@@ -2099,22 +2110,20 @@ private struct ScheduleInspectorPanel: View {
 
                 // Selected Period Callout (when clicking a specific occurrence)
                 if let occ = selectedOccurrence, occ.itemID == item.id {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 7) {
                         HStack {
                             Text(item.isPermanent ? "常驻持续活动" : (item.isOneShot ? "当前选中排期" : "当前选中第 \(occ.occurrenceIndex + 1) 期"))
                                 .font(.system(size: 11.5, weight: .bold))
                                 .foregroundStyle(Color.accentColor)
                             Spacer()
-                            Text(item.isPermanent ? "∞ 持续" : "\(occ.durationDays) 天")
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                            GlassStatusPill(text: item.isPermanent ? "∞ 持续" : "\(occ.durationDays) 天", color: .accentColor)
                         }
                         if item.isPermanent {
                             Text("自 \(occ.startDay.displayYMD)（周\(occ.startDay.weekdayShortZH)）起长期持续开启")
-                                .font(.system(size: 12, design: .monospaced))
+                                .font(.system(size: 11.5, design: .monospaced))
                         } else {
                             Text("\(occ.startDay.displayYMD)（周\(occ.startDay.weekdayShortZH)）~ \(occ.endDay.displayYMD)（周\(occ.endDay.weekdayShortZH)）")
-                                .font(.system(size: 12, design: .monospaced))
+                                .font(.system(size: 11.5, design: .monospaced))
                         }
                         if !item.isOneShot {
                             Button {
@@ -2123,27 +2132,26 @@ private struct ScheduleInspectorPanel: View {
                                 Label("拆出本期为独立排期", systemImage: "scissors")
                                     .frame(maxWidth: .infinity)
                             }
+                            .dectGlassButton(prominent: false)
                             .controlSize(.small)
-                            .buttonStyle(.bordered)
                         }
                     }
-                    .padding(9)
-                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                    .padding(10)
+                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.7))
                 }
 
                 if item.isDisabled {
                     Button("启用并排到当前窗口") {
                         model.reactivateItem(item.id, on: max(ScheduleDay.today, model.windowStart.addingDays(14)))
                     }
-                    .buttonStyle(.borderedProminent)
+                    .dectGlassButton(prominent: true)
                     .controlSize(.small)
                 }
 
-                Divider()
-
-                // Basic Info
+                // Basic Info Card
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("基础信息").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                    Text("基础信息").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
                     labeledField("ID") {
                         TextField("ID", text: binding(item, \.configID)).textFieldStyle(.roundedBorder)
                     }
@@ -2161,12 +2169,11 @@ private struct ScheduleInspectorPanel: View {
                         }
                     }
                 }
+                .dectGroupedCard(cornerRadius: 10, padding: 11)
 
-                Divider()
-
-                // Schedule Dates & Duration (Full support for BP, CardSeason, OldActivity, NewActivity!)
+                // Schedule Dates & Duration Card
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("排期时间").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                    Text("排期时间").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
 
                     if item.tableKind == .oldActivity && !item.startWeekdays.isEmpty {
                         Text("每周开启日").font(.system(size: 12))
@@ -2329,12 +2336,12 @@ private struct ScheduleInspectorPanel: View {
                         }
                     }
                 }
+                .dectGroupedCard(cornerRadius: 10, padding: 11)
 
                 // Table-specific fields
                 if item.tableKind == .oldActivity || item.tableKind == .newActivity {
-                    Divider()
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("分组与开关").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                        Text("分组与开关").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
                         HStack {
                             labeledField("GroupId") {
                                 TextField("0", value: binding(item, \.groupID), format: .number).textFieldStyle(.roundedBorder)
@@ -2351,10 +2358,10 @@ private struct ScheduleInspectorPanel: View {
                             Toggle("强制关闭 (Forbidden)", isOn: binding(item, \.forbidden))
                         }
                     }
+                    .dectGroupedCard(cornerRadius: 10, padding: 11)
                 } else if item.tableKind == .battlePass {
-                    Divider()
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("BattlePass 参数").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                        Text("BattlePass 参数").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
                         labeledField("奖励组") { TextField("groupId", text: extraBinding(item, "groupId")).textFieldStyle(.roundedBorder) }
                         labeledField("商品ID") { TextField("productId", text: extraBinding(item, "productId")).textFieldStyle(.roundedBorder) }
                         HStack {
@@ -2362,17 +2369,16 @@ private struct ScheduleInspectorPanel: View {
                             labeledField("宝箱") { TextField("box", text: extraBinding(item, "box")).textFieldStyle(.roundedBorder) }
                         }
                     }
+                    .dectGroupedCard(cornerRadius: 10, padding: 11)
                 } else if item.tableKind == .cardSeason {
-                    Divider()
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("卡牌赛季参数").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                        Text("卡牌赛季参数").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
                         labeledField("多语言") { TextField("Name", text: extraBinding(item, "Name")).textFieldStyle(.roundedBorder) }
                         labeledField("轮次Turns") { TextField("15,16", text: extraBinding(item, "Turns")).textFieldStyle(.roundedBorder) }
                         labeledField("图标") { TextField("InfoIcon", text: extraBinding(item, "InfoIcon")).textFieldStyle(.roundedBorder) }
                     }
+                    .dectGroupedCard(cornerRadius: 10, padding: 11)
                 }
-
-                Divider()
 
                 // Actions
                 VStack(spacing: 8) {
@@ -2380,12 +2386,14 @@ private struct ScheduleInspectorPanel: View {
                         Button { model.duplicateItem(item.id) } label: {
                             Label("复制新一期", systemImage: "doc.on.doc").frame(maxWidth: .infinity)
                         }
+                        .dectGlassButton(prominent: false)
                         if let fileURL = model.tableURL(for: item.tableKind) {
                             Button {
                                 openTableFile(fileURL, item.tableKind.displayName)
                             } label: {
                                 Label("打开原表", systemImage: "tablecells").frame(maxWidth: .infinity)
                             }
+                            .dectGlassButton(prominent: false)
                         }
                     }
                     if item.tableKind == .oldActivity || item.tableKind == .newActivity {
@@ -2395,17 +2403,20 @@ private struct ScheduleInspectorPanel: View {
                         } label: {
                             Label("本地屏蔽隐藏此行", systemImage: "eye.slash").frame(maxWidth: .infinity)
                         }
+                        .dectGlassButton(prominent: false)
                     }
                     Button(role: .destructive) {
                         model.deleteItem(item.id)
                     } label: {
                         Label("删除该条排期", systemImage: "trash").frame(maxWidth: .infinity)
                     }
+                    .dectGlassButton(prominent: false, tint: .red)
                 }
             }
             .controlSize(.small)
             .padding(14)
         }
+        .dectSoftScrollEdges(.vertical)
     }
 
     private func weekdayPicker(_ item: ScheduleItem) -> some View {
@@ -2494,107 +2505,116 @@ private struct AddScheduleItemSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("新增活动 / 赛季排期").font(.title3.bold())
+            GlassSheetHeader(
+                title: "新增活动 / 赛季排期",
+                subtitle: "添加到甘特图时间轴，确认后点右上角「写回配置表」落盘",
+                symbol: "calendar.badge.plus"
+            )
 
-            Picker("目标配置表", selection: $kind) {
-                ForEach(availableKinds) { k in
-                    Text(k.displayName).tag(k)
-                }
-            }
-            .onChange(of: kind) { _, _ in applyDefaultsForKind() }
-
-            if !templates.isEmpty {
-                Picker("基于模板复制（保留Luban字段）", selection: $templateItemID) {
-                    Text("空白新建").tag(UUID?.none)
-                    ForEach(templates) { tpl in
-                        Text("#\(tpl.configID) · \(tpl.name)").tag(Optional(tpl.id))
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("目标配置表", selection: $kind) {
+                    ForEach(availableKinds) { k in
+                        Text(k.displayName).tag(k)
                     }
                 }
-                .onChange(of: templateItemID) { _, tplID in
-                    if let tplID, let tpl = templates.first(where: { $0.id == tplID }) {
-                        if kind != .battlePass { name = "\(tpl.name)（新）" }
-                        activityType = tpl.activityType
-                        durationDays = tpl.effectiveDurationDays
-                        extendDays = tpl.extendDays
-                        isPermanent = tpl.isPermanent
-                        isCyclic = !tpl.isOneShot && !tpl.isPermanent
-                        if !tpl.isOneShot { cdDays = tpl.cdDays }
+                .onChange(of: kind) { _, _ in applyDefaultsForKind() }
+
+                if !templates.isEmpty {
+                    Picker("基于模板复制（保留Luban字段）", selection: $templateItemID) {
+                        Text("空白新建").tag(UUID?.none)
+                        ForEach(templates) { tpl in
+                            Text("#\(tpl.configID) · \(tpl.name)").tag(Optional(tpl.id))
+                        }
+                    }
+                    .onChange(of: templateItemID) { _, tplID in
+                        if let tplID, let tpl = templates.first(where: { $0.id == tplID }) {
+                            if kind != .battlePass { name = "\(tpl.name)（新）" }
+                            activityType = tpl.activityType
+                            durationDays = tpl.effectiveDurationDays
+                            extendDays = tpl.extendDays
+                            isPermanent = tpl.isPermanent
+                            isCyclic = !tpl.isOneShot && !tpl.isPermanent
+                            if !tpl.isOneShot { cdDays = tpl.cdDays }
+                        }
                     }
                 }
-            }
 
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("ID").font(.caption).foregroundStyle(.secondary)
-                    TextField("ID", text: $configID).textFieldStyle(.roundedBorder)
-                }.frame(width: 110)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(kind == .battlePass ? "展示名（自动生成）" : "描述名称 (#des)").font(.caption).foregroundStyle(.secondary)
-                    TextField("例如：情人节甜蜜寻宝", text: $name)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(kind == .battlePass)
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("ID").font(.caption).foregroundStyle(.secondary)
+                        TextField("ID", text: $configID).textFieldStyle(.roundedBorder)
+                    }.frame(width: 110)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(kind == .battlePass ? "展示名（自动生成）" : "描述名称 (#des)").font(.caption).foregroundStyle(.secondary)
+                        TextField("例如：情人节甜蜜寻宝", text: $name)
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(kind == .battlePass)
+                    }
                 }
-            }
 
-            if kind == .oldActivity || kind == .newActivity {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("ActivityType").font(.caption).foregroundStyle(.secondary)
-                    TextField("例如：Match / Dig / BakeRoom / Sudoku", text: $activityType).textFieldStyle(.roundedBorder)
-                }
-            }
-
-            HStack(spacing: 16) {
-                DatePicker("开始日期", selection: $startDate, displayedComponents: .date)
-                if !isPermanent {
-                    Stepper("持续 \(durationDays) 天", value: $durationDays, in: 1...9999)
-                } else {
-                    Text("∞ 常驻持续（99999h）")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(Color(red: 0.16, green: 0.50, blue: 0.58))
-                }
-            }
-
-            if !isPermanent {
-                HStack(spacing: 6) {
-                    Text("常用时长：").font(.caption).foregroundStyle(.secondary)
-                    ForEach([3, 4, 7, 14, 28, 56], id: \.self) { d in
-                        Button("\(d)天") { durationDays = d }.controlSize(.small)
+                if kind == .oldActivity || kind == .newActivity {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("ActivityType").font(.caption).foregroundStyle(.secondary)
+                        TextField("例如：Match / Dig / BakeRoom / Sudoku", text: $activityType).textFieldStyle(.roundedBorder)
                     }
                 }
             }
+            .dectGroupedCard(cornerRadius: 12, padding: 14)
 
-            if kind == .oldActivity || kind == .newActivity {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 16) {
-                    Toggle("常驻持续 (∞)", isOn: $isPermanent)
-                        .onChange(of: isPermanent) { _, perm in
-                            if perm { isCyclic = false; extendDays = 0 }
-                        }
+                    DatePicker("开始日期", selection: $startDate, displayedComponents: .date)
                     if !isPermanent {
-                        Toggle("周期循环", isOn: $isCyclic)
-                        if isCyclic {
-                            Stepper("CD \(cdDays) 天", value: $cdDays, in: 0...365)
+                        Stepper("持续 \(durationDays) 天", value: $durationDays, in: 1...9999)
+                    } else {
+                        GlassStatusPill(text: "∞ 常驻持续 (99999h)", color: Color(red: 0.16, green: 0.50, blue: 0.58))
+                    }
+                }
+
+                if !isPermanent {
+                    HStack(spacing: 6) {
+                        Text("常用时长：").font(.caption).foregroundStyle(.secondary)
+                        ForEach([3, 4, 7, 14, 28, 56], id: \.self) { d in
+                            Button("\(d)天") { durationDays = d }
+                                .dectGlassButton(prominent: durationDays == d)
+                                .controlSize(.small)
                         }
-                        Stepper("延长期 \(extendDays) 天", value: $extendDays, in: 0...14)
+                    }
+                }
+
+                if kind == .oldActivity || kind == .newActivity {
+                    HStack(spacing: 16) {
+                        Toggle("常驻持续 (∞)", isOn: $isPermanent)
+                            .onChange(of: isPermanent) { _, perm in
+                                if perm { isCyclic = false; extendDays = 0 }
+                            }
+                        if !isPermanent {
+                            Toggle("周期循环", isOn: $isCyclic)
+                            if isCyclic {
+                                Stepper("CD \(cdDays) 天", value: $cdDays, in: 0...365)
+                            }
+                            Stepper("延长期 \(extendDays) 天", value: $extendDays, in: 0...14)
+                        }
                     }
                 }
             }
-
-            Divider()
+            .dectGroupedCard(cornerRadius: 12, padding: 14)
 
             HStack {
-                Text("点击确定后加入甘特图，点右上角“写回配置表”即可落盘。").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }
+                    .dectGlassButton(prominent: false)
+                    .keyboardShortcut(.cancelAction)
                 Button("添加到时间轴") {
                     createAndDismiss()
                 }
-                .buttonStyle(.borderedProminent)
+                .dectGlassButton(prominent: true)
                 .keyboardShortcut(.defaultAction)
                 .disabled(configID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(20)
-        .frame(width: 540)
+        .padding(22)
+        .frame(width: 560)
         .onAppear {
             kind = availableKinds.contains(model.addPresetKind) ? model.addPresetKind : (availableKinds.first ?? .oldActivity)
             startDate = model.addPresetStartDay.localDate
@@ -2706,17 +2726,18 @@ private struct ConcurrencyDayDetailSheet: View {
         let active = model.activeOccurrences(on: day)
         let bigCount = model.projection.dailyBigActivityCounts[day] ?? 0
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("\(day.displayYMD)（周\(day.weekdayShortZH)）活动并发详情").font(.title3.bold())
-                    Text("当日大活动并发 \(bigCount) 个 · 全部活跃轨道 \(active.count) 条")
-                        .font(.caption)
-                        .foregroundStyle(bigCount >= 3 ? Color.red : Color.secondary)
-                }
-                Spacer()
-                Button("关闭", action: close).keyboardShortcut(.cancelAction)
-            }
-            Divider()
+            GlassSheetHeader(
+                title: "\(day.displayYMD)（周\(day.weekdayShortZH)）活动并发详情",
+                subtitle: "当日大活动并发 \(bigCount) 个 · 全部活跃轨道 \(active.count) 条",
+                symbol: bigCount >= 3 ? "exclamationmark.triangle.fill" : "calendar.badge.clock",
+                tint: bigCount >= 3 ? .red : .accentColor,
+                trailing: AnyView(
+                    Button("关闭", action: close)
+                        .dectGlassButton(prominent: false)
+                        .keyboardShortcut(.cancelAction)
+                )
+            )
+            Divider().opacity(0.5)
             if active.isEmpty {
                 ContentUnavailableView("当日暂无活动", systemImage: "calendar")
             } else {
@@ -2728,10 +2749,7 @@ private struct ConcurrencyDayDetailSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(entry.item.name).font(.body.weight(.medium))
-                                Text(entry.lane.group.title)
-                                    .font(.caption2)
-                                    .padding(.horizontal, 5).padding(.vertical, 1)
-                                    .background(.quaternary, in: Capsule())
+                                GlassStatusPill(text: entry.lane.group.title)
                             }
                             Text("\(entry.occurrence.startDay.displayYMD) ~ \(entry.item.isPermanent ? "持续开启" : entry.occurrence.endDay.displayYMD) · \(entry.item.tableKind.shortBadge) #\(entry.item.configID)")
                                 .font(.caption).foregroundStyle(.secondary)
@@ -2743,14 +2761,15 @@ private struct ConcurrencyDayDetailSheet: View {
                             model.selectOccurrence(itemID: entry.item.id, occurrenceID: entry.occurrence.id, openInspector: true)
                         }
                         .controlSize(.small)
-                        .buttonStyle(.bordered)
+                        .dectGlassButton(prominent: false)
                     }
                     .padding(.vertical, 3)
                 }
                 .listStyle(.inset)
+                .dectSoftScrollEdges(.vertical)
             }
         }
-        .padding(20)
-        .frame(width: 560, height: 420)
+        .padding(22)
+        .frame(width: 580, height: 430)
     }
 }

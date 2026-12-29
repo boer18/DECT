@@ -72,43 +72,60 @@ struct ProjectManagementPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("管理项目").font(.title2.bold())
-            Text("用上下箭头调整显示顺序；备注留空时显示原工程名。设置保存在这台 Mac 上。")
-                .font(.callout).foregroundStyle(.secondary)
+            GlassSheetHeader(
+                title: "管理项目",
+                subtitle: "用上下箭头调整显示顺序；备注留空时显示原工程名。设置保存在这台 Mac 上。",
+                symbol: "slider.horizontal.3"
+            )
             ScrollView {
-                LazyVStack(spacing: 0) {
+                LazyVStack(spacing: 8) {
                     ForEach($draft.projects) { $project in
                         HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(project.originalName).font(.body.weight(.medium))
-                                Text(project.rootURL.path).font(.caption).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(project.originalName).font(.system(size: 13.5, weight: .semibold))
+                                Text(project.rootURL.path).font(.system(size: 11)).foregroundStyle(.secondary)
                                     .lineLimit(1).truncationMode(.middle).help(project.rootURL.path)
                             }.frame(maxWidth: .infinity, alignment: .leading)
                             TextField("项目备注名", text: Binding(
                                 get: { project.remarkName ?? "" },
                                 set: { project.remarkName = $0 }
                             )).textFieldStyle(.roundedBorder).frame(width: 210)
-                            Button { draft.move(project.id, by: -1) } label: { Image(systemName: "arrow.up") }
-                                .disabled(draft.projects.first?.id == project.id).help("向前移动")
-                            Button { draft.move(project.id, by: 1) } label: { Image(systemName: "arrow.down") }
-                                .disabled(draft.projects.last?.id == project.id).help("向后移动")
-                        }.padding(.vertical, 12)
-                        Divider()
+                            DECTGlassContainer(spacing: 4) {
+                                HStack(spacing: 4) {
+                                    Button { draft.move(project.id, by: -1) } label: { Image(systemName: "arrow.up") }
+                                        .dectGlassButton(prominent: false)
+                                        .controlSize(.small)
+                                        .disabled(draft.projects.first?.id == project.id).help("向前移动")
+                                    Button { draft.move(project.id, by: 1) } label: { Image(systemName: "arrow.down") }
+                                        .dectGlassButton(prominent: false)
+                                        .controlSize(.small)
+                                        .disabled(draft.projects.last?.id == project.id).help("向后移动")
+                                }
+                            }
+                        }
+                        .dectGroupedCard(cornerRadius: 10, padding: 11)
                     }
                 }
-            }.frame(height: 340)
+            }
+            .dectSoftScrollEdges(.vertical)
+            .frame(height: 360)
             HStack {
                 Button("恢复默认顺序") {
                     draft.projects.sort { $0.displayPath.localizedStandardCompare($1.displayPath) == .orderedAscending }
                 }
+                .dectGlassButton(prominent: false)
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("取消") { dismiss() }
+                    .dectGlassButton(prominent: false)
+                    .keyboardShortcut(.cancelAction)
                 Button("保存") {
                     exporter.updateProjectPresentation(draft.projects)
                     dismiss()
-                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                }
+                .dectGlassButton(prominent: true)
+                .keyboardShortcut(.defaultAction)
             }
-        }.padding(24).frame(width: 720)
+        }.padding(24).frame(width: 740)
     }
 
 }

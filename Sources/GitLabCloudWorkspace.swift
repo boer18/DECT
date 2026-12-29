@@ -9,25 +9,43 @@ struct GitLabSignInSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("登录公司 GitLab", systemImage: "cloud").font(.title3.bold())
-            Text(CompanyGitLab.host).foregroundStyle(.secondary)
-            Text("在浏览器完成登录和两步验证，再创建仅勾选 read_api 的个人访问令牌。把生成的令牌粘贴到这里。")
-                .fixedSize(horizontal: false, vertical: true)
-            Link("在 GitLab 创建访问令牌", destination: CompanyGitLab.tokenURL)
-            SecureField("GitLab 访问令牌", text: $token).textFieldStyle(.roundedBorder)
-            Toggle("记住登录（存入 macOS 钥匙串）", isOn: $remember)
+            GlassSheetHeader(
+                title: "登录公司 GitLab",
+                subtitle: CompanyGitLab.host,
+                symbol: "cloud.fill"
+            )
+            VStack(alignment: .leading, spacing: 10) {
+                Text("在浏览器完成登录和两步验证，再创建仅勾选 read_api 的个人访问令牌。把生成的令牌粘贴到这里。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Link("在 GitLab 创建访问令牌 →", destination: CompanyGitLab.tokenURL)
+                    .font(.callout.weight(.medium))
+                SecureField("GitLab 访问令牌", text: $token).textFieldStyle(.roundedBorder)
+                Toggle("记住登录（存入 macOS 钥匙串）", isOn: $remember)
+            }
+            .dectGroupedCard(cornerRadius: 11, padding: 14)
             if let error = model.loginError {
-                Text(error).foregroundStyle(.red).textSelection(.enabled)
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
             }
             HStack {
                 if model.signingIn { ProgressView().controlSize(.small) }
                 Spacer()
-                Button("取消") { model.showsLogin = false }.keyboardShortcut(.cancelAction).disabled(model.signingIn)
+                Button("取消") { model.showsLogin = false }
+                    .dectGlassButton(prominent: false)
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(model.signingIn)
                 Button("连接 GitLab") {
                     Task { if await model.signIn(token, remember: remember) { token = "" } }
-                }.keyboardShortcut(.defaultAction).disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.signingIn)
+                }
+                .dectGlassButton(prominent: true)
+                .keyboardShortcut(.defaultAction)
+                .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.signingIn)
             }
-        }.padding(22).frame(width: 480).interactiveDismissDisabled(model.signingIn)
+        }.padding(24).frame(width: 500).interactiveDismissDisabled(model.signingIn)
     }
 }
 
@@ -37,16 +55,25 @@ struct GitLabProjectSearchSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("搜索云端项目", systemImage: "magnifyingglass").font(.title3.bold())
-            Text("按仓库或项目名称搜索 GitLab 中有权限的仓库。").foregroundStyle(.secondary)
-            TextField("仓库名称", text: $query).textFieldStyle(.roundedBorder).onSubmit(submit)
+            GlassSheetHeader(
+                title: "搜索云端项目",
+                subtitle: "按仓库或项目名称搜索 GitLab 中有权限的仓库",
+                symbol: "magnifyingglass"
+            )
+            GlassSearchField(placeholder: "仓库名称", text: $query, onSubmit: submit)
             HStack {
                 Button("返回我的仓库") { model.showsProjectSearch = false; model.refresh(search: "") }
+                    .dectGlassButton(prominent: false)
                 Spacer()
-                Button("取消") { model.showsProjectSearch = false }.keyboardShortcut(.cancelAction)
-                Button("搜索", action: submit).keyboardShortcut(.defaultAction).disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("取消") { model.showsProjectSearch = false }
+                    .dectGlassButton(prominent: false)
+                    .keyboardShortcut(.cancelAction)
+                Button("搜索", action: submit)
+                    .dectGlassButton(prominent: true)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }.padding(20).frame(width: 420)
+        }.padding(22).frame(width: 440)
             .onAppear { query = model.search }
     }
 
@@ -65,11 +92,24 @@ struct GitLabCloudWorkspace: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 if let project = cloud.selectedProject {
-                    Label(project.pathWithNamespace, systemImage: "cloud.fill").font(.headline).lineLimit(1)
+                    HStack(spacing: 8) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.14))
+                            Image(systemName: "cloud.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(.tint)
+                        }
+                        .frame(width: 26, height: 26)
+                        Text(project.pathWithNamespace)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
                 }
-                Text("只读").foregroundStyle(.secondary).font(.caption)
+                GlassStatusPill(text: "只读", symbol: "lock.fill")
                 Spacer()
                 if !cloud.branches.isEmpty {
                     Picker("分支", selection: Binding(get: { cloud.branchName }, set: cloud.selectBranch)) {
@@ -78,15 +118,22 @@ struct GitLabCloudWorkspace: View {
                 }
                 if !cloud.branchesLoaded {
                     Button(cloud.loadingBranches ? "正在读取分支…" : "读取其他分支") { cloud.loadBranches() }
+                        .dectGlassButton(prominent: false)
+                        .controlSize(.small)
                         .disabled(cloud.loadingProject || cloud.loadingBranches)
                 }
                 if let snapshot = cloud.snapshot {
-                    Text(snapshot.branch.commit.id.prefix(8)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                    GlassStatusPill(text: String(snapshot.branch.commit.id.prefix(8)), symbol: "number")
                 }
                 Button { cloud.reloadSelection() } label: { Label("刷新分支", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
+                    .dectGlassButton(prominent: false)
+                    .controlSize(.small)
                     .disabled(cloud.loadingProject).help("读取当前分支的最新版本")
-            }.padding(.horizontal, 16).padding(.vertical, 10)
-            Divider()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+            .background(.bar)
+            Divider().opacity(0.5)
             if cloud.loadingProject {
                 ProgressView("正在读取云端项目…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error = cloud.projectError {
@@ -101,6 +148,7 @@ struct GitLabCloudWorkspace: View {
                 }
             }
         }
+        .dectContentSurface(cornerRadius: 12)
     }
 }
 
@@ -115,14 +163,26 @@ private struct CloudWorkbookWorkspace: View {
 
     var body: some View {
         HSplitView {
-            VStack(alignment: .leading, spacing: 8) {
-                TextField("搜索配置表", text: $query).textFieldStyle(.roundedBorder).padding(.horizontal, 10).padding(.top, 10)
+            VStack(alignment: .leading, spacing: 0) {
+                GlassSearchField(placeholder: "搜索配置表", text: $query)
+                    .padding(10)
+                Divider().opacity(0.45)
                 List(selection: $selectedPath) {
                     ForEach(tables.filter { query.isEmpty || $0.path.localizedStandardContains(query) }, id: \.path) {
-                        Text(GitLabReadSession.relativePath($0.path, from: snapshot.structure.dataPath)).lineLimit(2).tag($0.path)
+                        Text(GitLabReadSession.relativePath($0.path, from: snapshot.structure.dataPath))
+                            .font(.system(size: 12))
+                            .lineLimit(2)
+                            .tag($0.path)
                     }
                 }
-            }.frame(minWidth: 220, idealWidth: 285, maxWidth: 375)
+                .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+                .dectSoftScrollEdges(.vertical)
+            }
+            .background {
+                MacOSVibrantBackdrop(material: .sidebar, blendingMode: .withinWindow)
+            }
+            .frame(minWidth: 220, idealWidth: 285, maxWidth: 375)
             if let entry = tables.first(where: { $0.path == selectedPath }) {
                 CloudWorkbookPane(client: client, snapshot: snapshot, entry: entry).id(entry.path)
             } else if let problem {
@@ -157,18 +217,24 @@ private struct CloudWorkbookPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(entry.name).font(.headline).lineLimit(1)
+            HStack(spacing: 10) {
+                Text(entry.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                 Spacer()
                 if !sheets.isEmpty {
                     Picker("工作表", selection: $selected) {
                         ForEach(sheets, id: \.name) { Text($0.name).tag($0.name) }
                     }.frame(maxWidth: 180)
-                    TextField("在表格中查找", text: $query).textFieldStyle(.roundedBorder).frame(width: 160)
+                    GlassSearchField(placeholder: "在表格中查找", text: $query).frame(width: 180)
                 }
-                Button("保存") {}.disabled(true).help("GitLab 配置表只读")
-            }.padding(12)
-            Divider()
+                Button("保存") {}
+                    .dectGlassButton(prominent: false)
+                    .controlSize(.small)
+                    .disabled(true).help("GitLab 配置表只读")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(.bar)
+            Divider().opacity(0.5)
             if let sheet = sheets.first(where: { $0.name == selected }) {
                 let file = ComparedFile(relativePath: entry.path, oldURL: nil, newURL: nil, status: .same,
                                         differences: [], note: "", oldSheets: [], newSheets: [sheet])
@@ -232,30 +298,40 @@ private struct CloudAudioView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Label("音频库", systemImage: "waveform").font(.headline)
-                Text("\(visible.count) / \(items.count) 项").font(.caption).foregroundStyle(.secondary)
+                Label("音频库", systemImage: "waveform").font(.system(size: 14, weight: .semibold))
+                GlassStatusPill(text: "\(visible.count) / \(items.count) 项")
                 Picker("音频类型", selection: $kind) {
                     Text("全部").tag(nil as AudioKind?)
                     ForEach(AudioKind.allCases) { Text($0.rawValue).tag(Optional($0)) }
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 220)
                 Spacer()
-                TextField("搜索音频名或路径", text: $query).textFieldStyle(.roundedBorder).frame(width: 205)
-                Button("读取其他目录…") { directoryProblem = nil; showsDirectories = true }.disabled(loading)
-                Button("导入音频…") {}.disabled(true).help("GitLab 音频库只读")
+                GlassSearchField(placeholder: "搜索音频名或路径", text: $query).frame(width: 210)
+                Button("读取其他目录…") { directoryProblem = nil; showsDirectories = true }
+                    .dectGlassButton(prominent: false)
+                    .controlSize(.small)
+                    .disabled(loading)
                 importMenu(for: visible.filter { selection.contains($0.id) })
-            }.padding(12)
-            Divider()
-            if loading {
-                ProgressView("正在读取云端音频目录…").frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let problem {
-                ContentUnavailableView("无法读取音频目录", systemImage: "waveform.badge.exclamationmark", description: Text(problem))
-            } else if visible.isEmpty {
-                ContentUnavailableView(items.isEmpty ? "此项目没有音频" : "没有匹配的音频", systemImage: "waveform")
-            } else {
-                audioList
             }
-            Divider()
-            controls
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(.bar)
+            Divider().opacity(0.5)
+            Group {
+                if loading {
+                    ProgressView("正在读取云端音频目录…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let problem {
+                    ContentUnavailableView("无法读取音频目录", systemImage: "waveform.badge.exclamationmark", description: Text(problem))
+                } else if visible.isEmpty {
+                    ContentUnavailableView(items.isEmpty ? "此项目没有音频" : "没有匹配的音频", systemImage: "waveform")
+                } else {
+                    audioList
+                        .dectSoftScrollEdges(.vertical)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                controls
+            }
         }
         .task { await load() }
         .sheet(item: $player.importTarget, onDismiss: player.cancelImport) { target in
@@ -268,19 +344,32 @@ private struct CloudAudioView: View {
             AudioOperationDetails(feedback: player.feedback, failures: player.failures) { showsFailures = false }
         }
         .sheet(isPresented: $showsDirectories) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("读取其他音频目录").font(.title3.bold())
-                Text("请输入 Unity 工程内的相对路径，例如 Assets/DLC/Audio。").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 14) {
+                GlassSheetHeader(
+                    title: "读取其他音频目录",
+                    subtitle: "请输入 Unity 工程内的相对路径，例如 Assets/DLC/Audio",
+                    symbol: "folder.badge.plus"
+                )
                 TextField("Assets/…", text: $additionalDirectory).textFieldStyle(.roundedBorder)
-                if let directoryProblem { Text(directoryProblem).foregroundStyle(.red) }
+                if let directoryProblem {
+                    Label(directoryProblem, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
                 HStack {
                     Spacer()
-                    Button("关闭") { showsDirectories = false }.keyboardShortcut(.cancelAction).disabled(loadingDirectory)
+                    Button("关闭") { showsDirectories = false }
+                        .dectGlassButton(prominent: false)
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(loadingDirectory)
                     Button(loadingDirectory ? "正在读取…" : "读取目录") {
                         Task { await addDirectory() }
-                    }.keyboardShortcut(.defaultAction).disabled(loadingDirectory || additionalDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .dectGlassButton(prominent: true)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(loadingDirectory || additionalDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-            }.padding(20).frame(width: 480).interactiveDismissDisabled(loadingDirectory)
+            }.padding(22).frame(width: 480).interactiveDismissDisabled(loadingDirectory)
         }
         .onDisappear { player.stop(); player.cancelImport() }
     }
@@ -343,31 +432,51 @@ private struct CloudAudioView: View {
         HStack(spacing: 12) {
             if let row = player.current {
                 play(row)
-                Button { player.stop() } label: { Image(systemName: "stop.fill") }.buttonStyle(.borderless).help("停止试听")
+                Button { player.stop() } label: { Image(systemName: "stop.fill").font(.system(size: 11.5)) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("停止试听")
             }
-            Toggle(isOn: $player.loopsPlayback) {
-                Label("循环播放", systemImage: "repeat.1").labelStyle(.iconOnly)
-            }.toggleStyle(.button)
+            Button {
+                player.loopsPlayback.toggle()
+            } label: {
+                Image(systemName: "repeat.1")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(player.loopsPlayback ? Color.accentColor : Color.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(player.loopsPlayback ? Color.accentColor.opacity(0.16) : Color.clear, in: Circle())
+            }
+            .buttonStyle(.plain)
             if let row = player.current {
-                Text(row.name).lineLimit(1)
-                if player.isPreparing { ProgressView().controlSize(.small); Text("正在下载并读取音频…") }
+                Text(row.name).font(.system(size: 12.5, weight: .semibold)).lineLimit(1).frame(maxWidth: 210, alignment: .leading)
+                if player.isPreparing { ProgressView().controlSize(.small); Text("正在下载并读取音频…").foregroundStyle(.secondary) }
                 else {
-                    Text(time(player.position)).monospacedDigit()
+                    Text(time(player.position)).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
                     Slider(value: Binding(get: { player.position }, set: player.seek), in: 0...max(0.01, player.duration))
                         .accessibilityLabel("试听进度")
-                    Text(time(player.duration)).monospacedDigit()
-                    Slider(value: $player.volume, in: 0...1).accessibilityLabel("试听音量").frame(width: 80)
+                        .controlSize(.small)
+                    Text(time(player.duration)).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                    Image(systemName: "speaker.wave.2").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Slider(value: $player.volume, in: 0...1).accessibilityLabel("试听音量").controlSize(.small).frame(width: 80)
                 }
-            } else { Text("选择一行开始试听").foregroundStyle(.secondary) }
+            } else {
+                Text("选择一行开始试听云端音频").font(.system(size: 12)).foregroundStyle(.secondary)
+            }
             Spacer()
             if player.isResolvingImport || player.isWriting { ProgressView().controlSize(.small) }
             if let feedback = player.feedback {
-                Text(feedback).lineLimit(1).help(feedback)
+                Text(feedback).lineLimit(1).foregroundStyle(.secondary).help(feedback)
                 if !player.failures.isEmpty {
-                    Button("查看详情") { showsFailures = true }.buttonStyle(.link)
+                    Button("查看详情") { showsFailures = true }
+                        .dectGlassButton(prominent: false, tint: .orange)
+                        .controlSize(.small)
                 }
             }
-        }.font(.caption).padding(.horizontal, 16).frame(height: 49)
+        }
+        .font(.caption)
+        .padding(.horizontal, 16)
+        .frame(height: 46)
+        .dectGlass(.regular, in: Capsule())
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private func time(_ seconds: Double) -> String {

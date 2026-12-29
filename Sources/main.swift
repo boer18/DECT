@@ -30,8 +30,10 @@ struct OneClickTableExportApp: App {
             ContentView()
                 .environmentObject(menuRouter)
         }
+            .windowStyle(.hiddenTitleBar)
+            .windowToolbarStyle(.unified(showsTitle: false))
             .windowResizability(.contentMinSize)
-            .defaultSize(width: 1400, height: 860)
+            .defaultSize(width: 1440, height: 880)
             .commands {
                 CommandMenu("表格工具") {
                     Button("选择 Project 目录…") {
@@ -65,6 +67,7 @@ struct OneClickTableExportApp: App {
         Window("表格工具帮助", id: "help") {
             AppHelpView()
         }
+            .windowToolbarStyle(.unified)
             .windowResizability(.contentMinSize)
             .defaultSize(width: 980, height: 680)
         Settings {
