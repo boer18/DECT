@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreText
 import CryptoKit
 import Foundation
 import SwiftUI
@@ -1973,10 +1974,12 @@ final class GridEditorModel: ObservableObject {
         return min(Self.maxColumns, max(baseline, required))
     }
     private func sourceAddress(_ address: GridAddress) -> GridAddress? {
-        GridWorkbookIO.addressBeforeOperations(address, operations: insertions)
+        if insertions.isEmpty { return address }
+        return GridWorkbookIO.addressBeforeOperations(address, operations: insertions)
     }
     private func displayAddress(_ address: GridAddress) -> GridAddress? {
-        GridWorkbookIO.addressAfterOperations(address, operations: insertions)
+        if insertions.isEmpty { return address }
+        return GridWorkbookIO.addressAfterOperations(address, operations: insertions)
     }
     func sourceText(_ address: GridAddress) -> String {
         guard let source = sourceAddress(address), let cell = snapshot?.cells[source] else { return "" }
@@ -2501,13 +2504,23 @@ final class GridEditorModel: ObservableObject {
 
 final class GridInsertMenuRowView: NSView, NSTextFieldDelegate {
     weak var presentingMenu: NSMenu?
-    private let titleButton: NSButton
+    private let imageView = NSImageView()
+    private let titleLabel: NSTextField
     private let countField: NSTextField
     private let stepper: NSStepper
     private let maximumCount: Int
     private let actionVerb: String
     private let action: (Int) -> Void
     private let fixedCount: Int?
+    private let baseIconColor: NSColor
+    private var isHovered = false {
+        didSet {
+            guard isHovered != oldValue else { return }
+            updateHighlightAppearance()
+            needsDisplay = true
+        }
+    }
+    private var hoverTrackingArea: NSTrackingArea?
 
     init(title: String, systemImage: String, defaultCount: Int = 1,
          maximumCount: Int, fixedCount: Int? = nil,
@@ -2519,37 +2532,32 @@ final class GridInsertMenuRowView: NSView, NSTextFieldDelegate {
         self.actionVerb = actionVerb
         self.action = action
         self.fixedCount = clampedFixedCount
-        titleButton = NSButton(title: title, target: nil, action: nil)
+        self.baseIconColor = iconColor
+        titleLabel = NSTextField(labelWithString: title)
         countField = NSTextField(string: String(min(max(1, clampedFixedCount ?? defaultCount), clampedMaximum)))
         stepper = NSStepper()
-        super.init(frame: NSRect(x: 0, y: 0, width: 232, height: 28))
+        super.init(frame: NSRect(x: 0, y: 0, width: 254, height: 30))
 
-        let imageView = NSImageView()
         imageView.image = Self.symbolImage(named: systemImage)
         imageView.imageScaling = .scaleProportionallyDown
         imageView.contentTintColor = iconColor
         imageView.setAccessibilityLabel(title)
         addSubview(imageView)
 
-        titleButton.isBordered = false
-        titleButton.bezelStyle = .inline
-        titleButton.setButtonType(.momentaryPushIn)
-        titleButton.alignment = .left
-        titleButton.font = .systemFont(ofSize: 13)
-        titleButton.contentTintColor = .labelColor
-        titleButton.target = self
-        titleButton.action = #selector(insertFromMenu(_:))
-        titleButton.setAccessibilityLabel(title)
-        addSubview(titleButton)
+        titleLabel.font = .systemFont(ofSize: 13)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setAccessibilityLabel(title)
+        addSubview(titleLabel)
 
         countField.alignment = .right
         countField.controlSize = .small
-        countField.font = .systemFont(ofSize: 12)
+        countField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         countField.bezelStyle = .roundedBezel
         countField.focusRingType = .none
         countField.delegate = self
         countField.target = self
-        countField.action = #selector(normalizeCountField(_:))
+        countField.action = #selector(submitCountField(_:))
         countField.setAccessibilityLabel("\(actionVerb)数量")
 
         stepper.minValue = 1
@@ -2564,15 +2572,14 @@ final class GridInsertMenuRowView: NSView, NSTextFieldDelegate {
         stepper.setAccessibilityLabel("调整\(actionVerb)数量")
 
         imageView.translatesAutoresizingMaskIntoConstraints = false
-        titleButton.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
         var constraints = [
-            imageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            imageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             imageView.centerYAnchor.constraint(equalTo: centerYAnchor),
             imageView.widthAnchor.constraint(equalToConstant: 16),
             imageView.heightAnchor.constraint(equalToConstant: 16),
-            titleButton.leadingAnchor.constraint(equalTo: imageView.trailingAnchor, constant: 7),
-            titleButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleButton.heightAnchor.constraint(equalToConstant: 22)
+            titleLabel.leadingAnchor.constraint(equalTo: imageView.trailingAnchor, constant: 8),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
         ]
         if fixedCount == nil {
             addSubview(countField)
@@ -2580,25 +2587,71 @@ final class GridInsertMenuRowView: NSView, NSTextFieldDelegate {
             countField.translatesAutoresizingMaskIntoConstraints = false
             stepper.translatesAutoresizingMaskIntoConstraints = false
             constraints += [
-                stepper.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+                stepper.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
                 stepper.centerYAnchor.constraint(equalTo: centerYAnchor),
-                stepper.widthAnchor.constraint(equalToConstant: 22),
-                stepper.heightAnchor.constraint(equalToConstant: 19),
-                countField.trailingAnchor.constraint(equalTo: stepper.leadingAnchor, constant: -2),
+                stepper.widthAnchor.constraint(equalToConstant: 18),
+                stepper.heightAnchor.constraint(equalToConstant: 20),
+                countField.trailingAnchor.constraint(equalTo: stepper.leadingAnchor, constant: -3),
                 countField.centerYAnchor.constraint(equalTo: centerYAnchor),
-                countField.widthAnchor.constraint(equalToConstant: 45),
-                countField.heightAnchor.constraint(equalToConstant: 20),
-                titleButton.trailingAnchor.constraint(equalTo: countField.leadingAnchor, constant: -6)
+                countField.widthAnchor.constraint(equalToConstant: 46),
+                countField.heightAnchor.constraint(equalToConstant: 21),
+                titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: countField.leadingAnchor, constant: -8)
             ]
         } else {
-            constraints.append(titleButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9))
+            constraints.append(titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14))
         }
         NSLayoutConstraint.activate(constraints)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: 232, height: 28) }
+    override var intrinsicContentSize: NSSize { NSSize(width: 254, height: 30) }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(p) else { return }
+        if fixedCount == nil {
+            if countField.frame.insetBy(dx: -2, dy: -2).contains(p) || stepper.frame.insetBy(dx: -2, dy: -2).contains(p) {
+                return
+            }
+        }
+        insertFromMenu(self)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard isHovered else { return }
+        let pillRect = bounds.insetBy(dx: 5, dy: 1.5)
+        let path = NSBezierPath(roundedRect: pillRect, xRadius: 6, yRadius: 6)
+        NSColor.selectedContentBackgroundColor.setFill()
+        path.fill()
+    }
+
+    private func updateHighlightAppearance() {
+        titleLabel.textColor = isHovered ? .selectedMenuItemTextColor : .labelColor
+        imageView.contentTintColor = isHovered ? .selectedMenuItemTextColor : baseIconColor
+    }
 
     private static func symbolImage(named name: String) -> NSImage {
         let candidates = [name, "rectangle.insert.row.above", "plus.rectangle"]
@@ -2619,8 +2672,8 @@ final class GridInsertMenuRowView: NSView, NSTextFieldDelegate {
         return count
     }
 
-    @objc private func normalizeCountField(_ sender: Any?) {
-        _ = normalizedCount()
+    @objc private func submitCountField(_ sender: Any?) {
+        insertFromMenu(sender)
     }
 
     @objc private func stepperChanged(_ sender: NSStepper) {
@@ -2660,24 +2713,18 @@ private struct GridInsertMenuItem {
     }
 }
 
-private func popUpGridInsertMenu(at point: NSPoint, in view: NSView,
-                                 items: [GridInsertMenuItem]) {
-    let menu = NSMenu()
-    menu.autoenablesItems = false
-    for item in items {
-        let menuItem = NSMenuItem()
-        let row = GridInsertMenuRowView(title: item.title,
-                                        systemImage: item.systemImage,
-                                        maximumCount: item.maximumCount,
-                                        fixedCount: item.fixedCount,
-                                        actionVerb: item.actionVerb,
-                                        iconColor: item.iconColor,
-                                        action: item.action)
-        menuItem.view = row
-        menu.addItem(menuItem)
-        row.presentingMenu = menu
-    }
-    menu.popUp(positioning: nil, at: point, in: view)
+private func makeGridInsertMenuItem(_ item: GridInsertMenuItem, in menu: NSMenu) -> NSMenuItem {
+    let menuItem = NSMenuItem()
+    let row = GridInsertMenuRowView(title: item.title,
+                                    systemImage: item.systemImage,
+                                    maximumCount: item.maximumCount,
+                                    fixedCount: item.fixedCount,
+                                    actionVerb: item.actionVerb,
+                                    iconColor: item.iconColor,
+                                    action: item.action)
+    menuItem.view = row
+    row.presentingMenu = menu
+    return menuItem
 }
 
 /// The default NSTextField field editor treats Return as “finish editing”.
@@ -2722,6 +2769,7 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
     struct ResolvedCellFont {
         let font: NSFont
         let syntheticOblique: Bool
+        let cacheTag: UInt64
     }
     private struct FontKey: Hashable {
         let familyKey: String
@@ -2730,7 +2778,199 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
         let italic: Bool
         let monospaced: Bool
     }
+    private struct CTLineCacheKey: Hashable {
+        let text: String
+        let fontTag: UInt64
+        let colorTag: UInt64
+    }
+    private struct CachedCTLine {
+        let line: CTLine
+        let width: CGFloat
+    }
+    private struct TruncatedCTLineKey: Hashable {
+        let base: CTLineCacheKey
+        let maxWidthPx: Int
+    }
+    private struct TruncTokenKey: Hashable {
+        let fontTag: UInt64
+        let colorTag: UInt64
+    }
+
     private static var fontCache: [FontKey: ResolvedCellFont] = [:]
+    private static var nextFontTag: UInt64 = 1
+    private static var rgbaColorCache: [UInt32: NSColor] = [:]
+    private static var ctLineCache: [CTLineCacheKey: CachedCTLine] = [:]
+    private static var truncatedLineCache: [TruncatedCTLineKey: CachedCTLine] = [:]
+    private static var truncTokenCache: [TruncTokenKey: CTLine] = [:]
+    private static var cachedAppearanceName: NSAppearance.Name?
+    private static var cachedRowHeaderBg: NSColor = .controlBackgroundColor
+    private static var cachedGutterBg: NSColor = .textBackgroundColor
+    private static var cachedHeaderBaseBg: NSColor = .controlBackgroundColor
+    private static var cachedHeaderGutterBg: NSColor = .windowBackgroundColor
+
+    static func ensureAppearanceColors(_ appearanceName: NSAppearance.Name?) {
+        guard cachedAppearanceName != appearanceName else { return }
+        cachedAppearanceName = appearanceName
+        ctLineCache.removeAll(keepingCapacity: true)
+        truncatedLineCache.removeAll(keepingCapacity: true)
+        truncTokenCache.removeAll(keepingCapacity: true)
+        cachedRowHeaderBg = NSColor.windowBackgroundColor.blended(withFraction: 0.4, of: .controlBackgroundColor) ?? .controlBackgroundColor
+        cachedGutterBg = NSColor.windowBackgroundColor.blended(withFraction: 0.45, of: .textBackgroundColor) ?? .textBackgroundColor
+        cachedHeaderBaseBg = NSColor.windowBackgroundColor.blended(withFraction: 0.45, of: .controlBackgroundColor) ?? .controlBackgroundColor
+        cachedHeaderGutterBg = NSColor.windowBackgroundColor.blended(withFraction: 0.65, of: .textBackgroundColor) ?? .windowBackgroundColor
+    }
+    static func rowHeaderBackground(_ appearanceName: NSAppearance.Name?) -> NSColor {
+        ensureAppearanceColors(appearanceName); return cachedRowHeaderBg
+    }
+    static func gutterBackground(_ appearanceName: NSAppearance.Name?) -> NSColor {
+        ensureAppearanceColors(appearanceName); return cachedGutterBg
+    }
+    static func headerBaseBackground(_ appearanceName: NSAppearance.Name?) -> NSColor {
+        ensureAppearanceColors(appearanceName); return cachedHeaderBaseBg
+    }
+    static func headerGutterBackground(_ appearanceName: NSAppearance.Name?) -> NSColor {
+        ensureAppearanceColors(appearanceName); return cachedHeaderGutterBg
+    }
+
+    private static let leftTruncPara: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle(); p.alignment = .left; p.lineBreakMode = .byTruncatingTail; return p
+    }()
+    private static let centerTruncPara: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle(); p.alignment = .center; p.lineBreakMode = .byTruncatingTail; return p
+    }()
+    private static let rightTruncPara: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle(); p.alignment = .right; p.lineBreakMode = .byTruncatingTail; return p
+    }()
+    private static let leftWrapPara: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle(); p.alignment = .left; p.lineBreakMode = .byWordWrapping; return p
+    }()
+    private static let centerWrapPara: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle(); p.alignment = .center; p.lineBreakMode = .byWordWrapping; return p
+    }()
+    private static let rightWrapPara: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle(); p.alignment = .right; p.lineBreakMode = .byWordWrapping; return p
+    }()
+
+    private static func cachedColor(forRGBA rgba: UInt32) -> NSColor {
+        if let hit = rgbaColorCache[rgba] { return hit }
+        if rgbaColorCache.count > 1_024 { rgbaColorCache.removeAll(keepingCapacity: true) }
+        let color = GridCellStyle.nsColor(rgba)
+        rgbaColorCache[rgba] = color
+        return color
+    }
+
+    private static func paragraphStyle(for align: NSTextAlignment, wraps: Bool) -> NSParagraphStyle {
+        if wraps {
+            switch align {
+            case .center: return centerWrapPara
+            case .right: return rightWrapPara
+            default: return leftWrapPara
+            }
+        }
+        switch align {
+        case .center: return centerTruncPara
+        case .right: return rightTruncPara
+        default: return leftTruncPara
+        }
+    }
+
+    private static func drawFastSingleLine(
+        _ text: String,
+        font: NSFont,
+        fontTag: UInt64,
+        color: NSColor,
+        colorTag: UInt64,
+        alignment: NSTextAlignment,
+        in rect: NSRect,
+        padX: CGFloat,
+        syntheticOblique: Bool = false,
+        appearanceName: NSAppearance.Name?
+    ) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ensureAppearanceColors(appearanceName)
+        let innerW = max(0, rect.width - padX * 2)
+        guard innerW > 2 else { return }
+
+        let key = CTLineCacheKey(text: text, fontTag: fontTag, colorTag: colorTag)
+        let entry: CachedCTLine
+        if let hit = ctLineCache[key] {
+            entry = hit
+        } else {
+            if ctLineCache.count >= 12_000 {
+                ctLineCache.removeAll(keepingCapacity: true)
+            }
+            let attr = NSAttributedString(string: text, attributes: [
+                .font: font,
+                .foregroundColor: color
+            ])
+            let line = CTLineCreateWithAttributedString(attr)
+            let w = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            let created = CachedCTLine(line: line, width: w)
+            ctLineCache[key] = created
+            entry = created
+        }
+
+        let drawLine: CTLine
+        let drawWidth: CGFloat
+        if entry.width <= innerW + 0.5 {
+            drawLine = entry.line
+            drawWidth = entry.width
+        } else {
+            let maxWidthPx = Int(innerW.rounded(.down))
+            let tKey = TruncatedCTLineKey(base: key, maxWidthPx: maxWidthPx)
+            if let hitTrunc = truncatedLineCache[tKey] {
+                drawLine = hitTrunc.line
+                drawWidth = hitTrunc.width
+            } else {
+                if truncatedLineCache.count >= 6_000 {
+                    truncatedLineCache.removeAll(keepingCapacity: true)
+                }
+                let tokKey = TruncTokenKey(fontTag: fontTag, colorTag: colorTag)
+                let token: CTLine
+                if let hitTok = truncTokenCache[tokKey] {
+                    token = hitTok
+                } else {
+                    if truncTokenCache.count >= 256 { truncTokenCache.removeAll(keepingCapacity: true) }
+                    token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [
+                        .font: font,
+                        .foregroundColor: color
+                    ]))
+                    truncTokenCache[tokKey] = token
+                }
+                if let truncated = CTLineCreateTruncatedLine(entry.line, Double(innerW), .end, token) {
+                    let tw = CGFloat(CTLineGetTypographicBounds(truncated, nil, nil, nil))
+                    truncatedLineCache[tKey] = CachedCTLine(line: truncated, width: tw)
+                    drawLine = truncated
+                    drawWidth = tw
+                } else {
+                    drawLine = entry.line
+                    drawWidth = entry.width
+                }
+            }
+        }
+
+        let x: CGFloat
+        switch alignment {
+        case .right:
+            x = rect.minX + padX + max(0, innerW - drawWidth)
+        case .center:
+            x = rect.minX + padX + max(0, floor((innerW - drawWidth) * 0.5))
+        default:
+            x = rect.minX + padX
+        }
+        let asc = font.ascender
+        let lineH = ceil(asc - font.descender + font.leading)
+        let baselineY = rect.minY + floor((rect.height - lineH) * 0.5) + asc
+
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: rect.minX + padX, y: rect.minY, width: innerW, height: rect.height))
+        ctx.textMatrix = syntheticOblique
+            ? CGAffineTransform(a: 1, b: 0, c: 0.16, d: -1, tx: 0, ty: 0)
+            : CGAffineTransform(scaleX: 1, y: -1)
+        ctx.textPosition = CGPoint(x: x, y: baselineY)
+        CTLineDraw(drawLine, ctx)
+        ctx.restoreGState()
+    }
 
     var isRowHeader = false
     var isRowSelected = false
@@ -2764,7 +3004,9 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
             italic: italic,
             monospaced: monospaced
         )
-        let entry = ResolvedCellFont(font: resolved.font, syntheticOblique: resolved.needsSyntheticOblique)
+        let tag = nextFontTag
+        nextFontTag &+= 1
+        let entry = ResolvedCellFont(font: resolved.font, syntheticOblique: resolved.needsSyntheticOblique, cacheTag: tag)
         fontCache[key] = entry
         return entry
     }
@@ -2820,7 +3062,7 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
                 NSColor.controlAccentColor.setFill()
                 NSRect(x: fullRect.maxX - max(2, 2.2 * z), y: fullRect.minY, width: max(2, 2.2 * z), height: fullRect.height).fill()
             } else {
-                (NSColor.windowBackgroundColor.blended(withFraction: 0.4, of: .controlBackgroundColor) ?? .controlBackgroundColor).setFill()
+                Self.rowHeaderBackground(controlView.effectiveAppearance.name).setFill()
                 fullRect.fill()
             }
             NSColor.separatorColor.withAlphaComponent(0.6).setFill()
@@ -2828,24 +3070,24 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
 
             let label = stringValue
             guard !label.isEmpty else { return }
-            let hdrFont = Self.resolveCachedFont(name: nil, size: 12.0 * z, bold: isRowSelected, italic: false, monospaced: true).font
-            let pStyle = NSMutableParagraphStyle()
-            pStyle.alignment = .center
-            pStyle.lineBreakMode = .byClipping
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: hdrFont,
-                .foregroundColor: isRowSelected ? NSColor.controlAccentColor : NSColor.secondaryLabelColor,
-                .paragraphStyle: pStyle
-            ]
-            let lineH = ceil(hdrFont.ascender - hdrFont.descender + hdrFont.leading)
-            let y = cellFrame.minY + max(0, floor((cellFrame.height - lineH) * 0.5))
-            (label as NSString).draw(in: NSRect(x: cellFrame.minX + 2, y: y, width: max(0, cellFrame.width - 4), height: lineH + 2), withAttributes: attrs)
+            let hdrResolved = Self.resolveCachedFont(name: nil, size: 12.0 * z, bold: isRowSelected, italic: false, monospaced: true)
+            Self.drawFastSingleLine(
+                label,
+                font: hdrResolved.font,
+                fontTag: hdrResolved.cacheTag,
+                color: isRowSelected ? NSColor.controlAccentColor : NSColor.secondaryLabelColor,
+                colorTag: isRowSelected ? 0x0100_0000_0001 : 0x0100_0000_0002,
+                alignment: .center,
+                in: cellFrame,
+                padX: 2,
+                appearanceName: controlView.effectiveAppearance.name
+            )
             return
         }
 
         // Data Cell Background Layering
-        if let xlFill = xlsxStyle?.nsFillColor {
-            xlFill.setFill()
+        if let fillRGBA = xlsxStyle?.fillRGBA {
+            Self.cachedColor(forRGBA: fillRGBA).setFill()
             fullRect.fill()
         } else {
             switch lubanRole {
@@ -2939,15 +3181,27 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
         )
         let cellFont = resolvedFont.font
 
-        let fgColor: NSColor = {
-            if let xlColor = xlsxStyle?.nsTextColor { return xlColor }
+        let fgColor: NSColor
+        let fgColorTag: UInt64
+        if let rgba = xlsxStyle?.textRGBA {
+            fgColor = Self.cachedColor(forRGBA: rgba)
+            fgColorTag = UInt64(rgba)
+        } else {
             switch lubanRole {
-            case .varHeader: return .labelColor
-            case .typeHeader: return .systemIndigo
-            case .commentRow: return .secondaryLabelColor
-            case .normal: return isLubanCommentCol ? .secondaryLabelColor : .labelColor
+            case .varHeader:
+                fgColor = .labelColor; fgColorTag = 0x0200_0000_0001
+            case .typeHeader:
+                fgColor = .systemIndigo; fgColorTag = 0x0200_0000_0002
+            case .commentRow:
+                fgColor = .secondaryLabelColor; fgColorTag = 0x0200_0000_0003
+            case .normal:
+                if isLubanCommentCol {
+                    fgColor = .secondaryLabelColor; fgColorTag = 0x0200_0000_0003
+                } else {
+                    fgColor = .labelColor; fgColorTag = 0x0200_0000_0001
+                }
             }
-        }()
+        }
 
         let align: NSTextAlignment = {
             switch xlsxStyle?.alignment ?? .general {
@@ -2962,10 +3216,26 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
             }
         }()
 
-        let pStyle = NSMutableParagraphStyle()
-        pStyle.alignment = align
-        pStyle.lineBreakMode = wrapsLines ? .byWordWrapping : .byTruncatingTail
+        let padX = max(4, 6 * z)
+        let hasSpecialAttrs = (xlsxStyle?.underline == true) || (xlsxStyle?.strikethrough == true)
+        if !wrapsLines && !hasSpecialAttrs {
+            let singleStr = str.contains("\n") ? str.replacingOccurrences(of: "\n", with: " ↵ ") : str
+            Self.drawFastSingleLine(
+                singleStr,
+                font: cellFont,
+                fontTag: resolvedFont.cacheTag,
+                color: fgColor,
+                colorTag: fgColorTag,
+                alignment: align,
+                in: cellFrame,
+                padX: padX,
+                syntheticOblique: resolvedFont.syntheticOblique,
+                appearanceName: controlView.effectiveAppearance.name
+            )
+            return
+        }
 
+        let pStyle = Self.paragraphStyle(for: align, wraps: wrapsLines)
         var attrs: [NSAttributedString.Key: Any] = [
             .font: cellFont,
             .foregroundColor: fgColor,
@@ -2981,50 +3251,80 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
             attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
         }
 
-        let padX = max(4, 6 * z)
         let innerW = max(0, cellFrame.width - padX * 2)
         let lineH = ceil(cellFont.ascender - cellFont.descender + cellFont.leading)
-        if wrapsLines || str.contains("\n") {
-            if wrapsLines {
-                let padY = max(2, 3 * z)
-                let drawRect = NSRect(x: cellFrame.minX + padX, y: cellFrame.minY + padY, width: innerW, height: max(0, cellFrame.height - padY * 2))
-                (str as NSString).draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine], attributes: attrs)
-            } else {
-                let firstLine = str.replacingOccurrences(of: "\n", with: " ↵ ")
-                let y = cellFrame.minY + max(0, floor((cellFrame.height - lineH) * 0.5))
-                (firstLine as NSString).draw(in: NSRect(x: cellFrame.minX + padX, y: y, width: innerW, height: lineH + 2), withAttributes: attrs)
-            }
+        if wrapsLines {
+            let padY = max(2, 3 * z)
+            let drawRect = NSRect(x: cellFrame.minX + padX, y: cellFrame.minY + padY, width: innerW, height: max(0, cellFrame.height - padY * 2))
+            (str as NSString).draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine], attributes: attrs)
         } else {
+            let display = str.contains("\n") ? str.replacingOccurrences(of: "\n", with: " ↵ ") : str
             let y = cellFrame.minY + max(0, floor((cellFrame.height - lineH) * 0.5))
-            (str as NSString).draw(in: NSRect(x: cellFrame.minX + padX, y: y, width: innerW, height: lineH + 2), withAttributes: attrs)
+            (display as NSString).draw(in: NSRect(x: cellFrame.minX + padX, y: y, width: innerW, height: lineH + 2), withAttributes: attrs)
         }
     }
 
     static func drawBorders(_ borders: GridCellBorders, in rect: NSRect, zoom: CGFloat) {
         if let top = borders.top {
-            GridCellStyle.nsColor(top.rgba).setFill()
+            cachedColor(forRGBA: top.rgba).setFill()
             let h = max(0.75, top.width * zoom)
             NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: h).fill()
         }
         if let bottom = borders.bottom {
-            GridCellStyle.nsColor(bottom.rgba).setFill()
+            cachedColor(forRGBA: bottom.rgba).setFill()
             let h = max(0.75, bottom.width * zoom)
             NSRect(x: rect.minX, y: rect.maxY - h, width: rect.width, height: h).fill()
         }
         if let left = borders.left {
-            GridCellStyle.nsColor(left.rgba).setFill()
+            cachedColor(forRGBA: left.rgba).setFill()
             let w = max(0.75, left.width * zoom)
             NSRect(x: rect.minX, y: rect.minY, width: w, height: rect.height).fill()
         }
         if let right = borders.right {
-            GridCellStyle.nsColor(right.rgba).setFill()
+            cachedColor(forRGBA: right.rgba).setFill()
             let w = max(0.75, right.width * zoom)
             NSRect(x: rect.maxX - w, y: rect.minY, width: w, height: rect.height).fill()
         }
     }
 }
 final class CellGridTable: NSTableView, NSTextInputClient {
+    override class var isCompatibleWithResponsiveScrolling: Bool { true }
     weak var editor: GridEditorModel?
+
+    private var gridContentRightEdge: CGFloat {
+        guard numberOfColumns > 0 else { return 0 }
+        return rect(ofColumn: numberOfColumns - 1).maxX
+    }
+
+    override func drawBackground(inClipRect clipRect: NSRect) {
+        let rightEdge = gridContentRightEdge
+        if rightEdge > 0 && clipRect.minX < rightEdge {
+            var activeRect = clipRect
+            activeRect.size.width = min(clipRect.maxX, rightEdge) - clipRect.minX
+            super.drawBackground(inClipRect: activeRect)
+        }
+        if clipRect.maxX > rightEdge {
+            let gutterX = max(clipRect.minX, rightEdge)
+            let gutterRect = NSRect(x: gutterX, y: clipRect.minY, width: clipRect.maxX - gutterX, height: clipRect.height)
+            ProSpreadsheetTextFieldCell.gutterBackground(effectiveAppearance.name).setFill()
+            gutterRect.fill()
+        }
+    }
+
+    override func drawGrid(inClipRect clipRect: NSRect) {
+        let rightEdge = gridContentRightEdge
+        guard rightEdge > 0 else { return }
+        if clipRect.minX < rightEdge {
+            var activeRect = clipRect
+            activeRect.size.width = min(clipRect.maxX, rightEdge) - clipRect.minX
+            super.drawGrid(inClipRect: activeRect)
+        }
+        // Crisp right closing line on the rightmost column so its right edge matches the column header cleanly
+        if clipRect.maxX >= rightEdge - 1.5 && clipRect.minX <= rightEdge + 1.5 {
+            NSColor.separatorColor.withAlphaComponent(0.6).setFill()
+            NSRect(x: rightEdge - 0.8, y: clipRect.minY, width: 0.8, height: clipRect.height).fill()
+        }
+    }
     var rowOffset = 0
     var columnOffset = -1
     var draggingRows = false
@@ -3312,7 +3612,9 @@ final class CellGridTable: NSTableView, NSTextInputClient {
         let cell = frameOfCell(atColumn: localCol, row: globalRow)
         guard !cell.isNull, !cell.isEmpty else { return nil }
         let side = min(CGFloat(8.5), max(CGFloat(6.5), min(cell.width, cell.height) - 4))
-        return NSRect(x: cell.maxX - side / 2, y: cell.maxY - side / 2, width: side, height: side)
+        let maxEdgeX = gridContentRightEdge > 0 ? gridContentRightEdge - side - 1 : cell.maxX
+        let hx = min(cell.maxX - side / 2, maxEdgeX)
+        return NSRect(x: hx, y: cell.maxY - side / 2, width: side, height: side)
     }
     func gridRangeRect(rows: ClosedRange<Int>, columns: ClosedRange<Int>) -> NSRect? {
         guard numberOfRows > 0, numberOfColumns > 0 else { return nil }
@@ -3612,24 +3914,57 @@ final class CellGridTable: NSTableView, NSTextInputClient {
             let selectedRows = editor.selectRowsForContextMenu(row)
             let deleteStart = selectedRows.lowerBound
             let deleteCount = selectedRows.count
-            popUpGridInsertMenu(at: point, in: self, items: [
+            let canDeleteRows = selectedRows.upperBound < editor.usedRowCount
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            menu.addItem(makeGridInsertMenuItem(
                 GridInsertMenuItem(title: "在上方插入行", systemImage: "rectangle.insert.row.above",
                                    maximumCount: max(1, 1_048_576 - row),
                                    action: { [weak editor] count in
                                        editor?.insert(axis: .rows, at: row, count: count)
                                    }),
+                in: menu
+            ))
+            menu.addItem(makeGridInsertMenuItem(
                 GridInsertMenuItem(title: "在下方插入行", systemImage: "rectangle.insert.row.below",
                                    maximumCount: max(1, 1_048_576 - (row + 1)),
                                    action: { [weak editor] count in
                                        editor?.insert(axis: .rows, at: row + 1, count: count)
                                    }),
-                GridInsertMenuItem(title: "删除行", systemImage: "trash",
-                                   maximumCount: deleteCount, fixedCount: deleteCount,
-                                   actionVerb: "删除", iconColor: .systemRed,
-                                   action: { [weak editor] count in
-                                       editor?.remove(axis: .rows, at: deleteStart, count: count)
-                                   })
-            ])
+                in: menu
+            ))
+            menu.addItem(GridActionMenuItem(title: "克隆第 \(row + 1) 行到下方", symbol: "doc.on.doc") { [weak editor] in
+                editor?.duplicateRowBelow(row)
+            })
+            menu.addItem(.separator())
+            menu.addItem(GridActionMenuItem(title: deleteCount > 1 ? "复制所选 \(deleteCount) 行" : "复制第 \(row + 1) 行", symbol: "doc.on.clipboard", keyEquivalent: "c") { [weak editor] in
+                editor?.copy()
+            })
+            menu.addItem(GridActionMenuItem(title: "粘贴到当前行", symbol: "clipboard", keyEquivalent: "v") { [weak editor] in
+                editor?.paste()
+            })
+            menu.addItem(GridActionMenuItem(title: deleteCount > 1 ? "清空所选 \(deleteCount) 行内容" : "清空第 \(row + 1) 行内容", symbol: "eraser") { [weak editor] in
+                editor?.clearSelection()
+            })
+            menu.addItem(.separator())
+            menu.addItem(GridActionMenuItem(title: "冻结到第 \(row + 1) 行", symbol: "pin") { [weak editor] in
+                guard let editor else { return }
+                editor.frozenRows = min(row + 1, max(0, editor.rowCount - 1))
+                editor.revision += 1
+            })
+            if editor.frozenRows > 0 {
+                menu.addItem(GridActionMenuItem(title: "取消行冻结", symbol: "pin.slash") { [weak editor] in
+                    guard let editor else { return }
+                    editor.frozenRows = 0
+                    editor.revision += 1
+                })
+            }
+            menu.addItem(.separator())
+            let delTitle = deleteCount > 1 ? "删除所选 \(deleteCount) 行" : "删除第 \(row + 1) 行"
+            menu.addItem(GridActionMenuItem(title: delTitle, symbol: "trash", enabled: canDeleteRows) { [weak editor] in
+                editor?.remove(axis: .rows, at: deleteStart, count: deleteCount)
+            })
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
             return
         }
 
@@ -3862,7 +4197,7 @@ final class GridColumnHeader: NSTableHeaderView {
     override func draw(_ dirtyRect: NSRect) {
         let clampedDirty = bounds.intersection(dirtyRect)
         guard !clampedDirty.isNull, !clampedDirty.isEmpty else { return }
-        let baseBg = NSColor.windowBackgroundColor.blended(withFraction: 0.45, of: .controlBackgroundColor) ?? .controlBackgroundColor
+        let baseBg = ProSpreadsheetTextFieldCell.headerBaseBackground(effectiveAppearance.name)
         baseBg.setFill()
         clampedDirty.fill()
 
@@ -3907,8 +4242,18 @@ final class GridColumnHeader: NSTableHeaderView {
             (title as NSString).draw(in: NSRect(x: rect.minX + 3, y: y, width: max(0, rect.width - 6), height: lineH + 2), withAttributes: attrs)
         }
 
-        NSColor.separatorColor.withAlphaComponent(0.75).setFill()
-        NSRect(x: clampedDirty.minX, y: bounds.maxY - 0.8, width: clampedDirty.width, height: 0.8).fill()
+        let lastColRightEdge: CGFloat = colCount > 0 ? headerRect(ofColumn: colCount - 1).maxX : 0
+        if lastColRightEdge > 0 && clampedDirty.maxX > lastColRightEdge {
+            let gx = max(clampedDirty.minX, lastColRightEdge)
+            ProSpreadsheetTextFieldCell.headerGutterBackground(effectiveAppearance.name).setFill()
+            NSRect(x: gx, y: bounds.minY, width: clampedDirty.maxX - gx, height: bounds.height).fill()
+        }
+
+        let borderRight = min(clampedDirty.maxX, lastColRightEdge > 0 ? lastColRightEdge : clampedDirty.maxX)
+        if borderRight > clampedDirty.minX {
+            NSColor.separatorColor.withAlphaComponent(0.75).setFill()
+            NSRect(x: clampedDirty.minX, y: bounds.maxY - 0.8, width: borderRight - clampedDirty.minX, height: 0.8).fill()
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -3940,6 +4285,33 @@ final class GridColumnHeader: NSTableHeaderView {
               !editor.isBusy else { return }
         let point = convert(event.locationInWindow, from: nil)
         let c = table.dataColumn(column(at: point))
+        if c == -1 {
+            table.endDirectTyping()
+            table.window?.makeFirstResponder(table)
+            table.editor?.onActivate?()
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            menu.addItem(GridActionMenuItem(title: "全选数据区", symbol: "selection.pin.in.out", keyEquivalent: "a") { [weak editor] in
+                editor?.selectAllDataOrSheet()
+            })
+            menu.addItem(GridActionMenuItem(title: "一键冻结 Luban 表头（##）", symbol: "pin") { [weak editor] in
+                editor?.freezeLubanHeaders()
+            })
+            menu.addItem(GridActionMenuItem(title: "适配列宽", symbol: "arrow.left.and.right") { [weak editor] in
+                editor?.fitColumns()
+            })
+            if editor.frozenRows > 0 || editor.frozenColumns > 0 {
+                menu.addItem(.separator())
+                menu.addItem(GridActionMenuItem(title: "取消全部冻结", symbol: "pin.slash") { [weak editor] in
+                    guard let editor else { return }
+                    editor.frozenRows = 0
+                    editor.frozenColumns = 0
+                    editor.revision += 1
+                })
+            }
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+            return
+        }
         guard c >= 0, c < editor.columnCount else {
             super.rightMouseDown(with: event)
             return
@@ -3950,30 +4322,70 @@ final class GridColumnHeader: NSTableHeaderView {
         let selectedColumns = editor.selectColumnsForContextMenu(c)
         let deleteStart = selectedColumns.lowerBound
         let deleteCount = selectedColumns.count
-        popUpGridInsertMenu(at: point, in: self, items: [
+        let canDeleteCols = selectedColumns.upperBound < editor.usedColumnCount
+        let colLabel = GridAddress.columnName(c)
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(makeGridInsertMenuItem(
             GridInsertMenuItem(title: "在左侧插入列", systemImage: "rectangle.insert.column.left",
-                               maximumCount: max(1, 256 - c),
+                               maximumCount: max(1, GridEditorModel.maxColumns - c),
                                action: { [weak editor] count in
                                    editor?.insert(axis: .columns, at: c, count: count)
                                }),
+            in: menu
+        ))
+        menu.addItem(makeGridInsertMenuItem(
             GridInsertMenuItem(title: "在右侧插入列", systemImage: "rectangle.insert.column.right",
-                               maximumCount: max(1, 256 - (c + 1)),
+                               maximumCount: max(1, GridEditorModel.maxColumns - (c + 1)),
                                action: { [weak editor] count in
                                    editor?.insert(axis: .columns, at: c + 1, count: count)
                                }),
-            GridInsertMenuItem(title: "删除列", systemImage: "trash",
-                               maximumCount: deleteCount, fixedCount: deleteCount,
-                               actionVerb: "删除", iconColor: .systemRed,
-                               action: { [weak editor] count in
-                                   editor?.remove(axis: .columns, at: deleteStart, count: count)
-                               })
-        ])
+            in: menu
+        ))
+        menu.addItem(.separator())
+        menu.addItem(GridActionMenuItem(title: "自动适配 \(colLabel) 列宽度", symbol: "arrow.left.and.right") { [weak editor] in
+            editor?.autoFitColumn(c)
+        })
+        menu.addItem(GridActionMenuItem(title: "按 \(colLabel) 列升序排序（跳过表头）", symbol: "arrow.up") { [weak editor] in
+            editor?.sortColumn(c, ascending: true)
+        })
+        menu.addItem(GridActionMenuItem(title: "按 \(colLabel) 列降序排序（跳过表头）", symbol: "arrow.down") { [weak editor] in
+            editor?.sortColumn(c, ascending: false)
+        })
+        menu.addItem(.separator())
+        menu.addItem(GridActionMenuItem(title: deleteCount > 1 ? "复制所选 \(deleteCount) 列" : "复制 \(colLabel) 列", symbol: "doc.on.clipboard", keyEquivalent: "c") { [weak editor] in
+            editor?.copy()
+        })
+        menu.addItem(GridActionMenuItem(title: deleteCount > 1 ? "清空所选 \(deleteCount) 列内容" : "清空 \(colLabel) 列内容", symbol: "eraser") { [weak editor] in
+            editor?.clearSelection()
+        })
+        menu.addItem(GridActionMenuItem(title: "冻结到 \(colLabel) 列", symbol: "pin") { [weak editor] in
+            guard let editor else { return }
+            editor.frozenColumns = min(c + 1, max(0, editor.columnCount - 1))
+            editor.revision += 1
+        })
+        if editor.frozenColumns > 0 {
+            menu.addItem(GridActionMenuItem(title: "取消列冻结", symbol: "pin.slash") { [weak editor] in
+                guard let editor else { return }
+                editor.frozenColumns = 0
+                editor.revision += 1
+            })
+        }
+        menu.addItem(.separator())
+        let delTitle = deleteCount > 1 ? "删除所选 \(deleteCount) 列" : "删除 \(colLabel) 列"
+        menu.addItem(GridActionMenuItem(title: delTitle, symbol: "trash", enabled: canDeleteCols) { [weak editor] in
+            editor?.remove(axis: .columns, at: deleteStart, count: deleteCount)
+        })
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
     override func mouseDragged(with event: NSEvent) {
         if let column = resizingColumn {
             let point = convert(event.locationInWindow, from: nil)
             column.width = min(column.maxWidth, max(column.minWidth, resizeStartWidth + point.x - resizeStartX))
+            tableView?.tile()
             tableView?.needsDisplay = true
+            needsDisplay = true
             return
         }
         guard let table = tableView as? CellGridTable else { return }
@@ -4372,7 +4784,7 @@ final class FrozenGridView: NSView {
                 addSubview(region.scroll)
                 region.scroll.contentView.postsBoundsChangedNotifications = true
                 observations.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
-                    object: region.scroll.contentView, queue: .main) { [weak self] _ in
+                    object: region.scroll.contentView, queue: nil) { [weak self] _ in
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         self.updateFillOptionsButton()
@@ -4430,6 +4842,7 @@ final class FrozenGridView: NSView {
                     }
                 }
                 ($0.table.headerView as? GridColumnHeader)?.applyZoom(model.zoom)
+                $0.table.tile()
                 $0.table.reloadData()
                 $0.alignDocumentToHeader()
                 $0.table.headerView?.needsDisplay = true
@@ -4586,6 +4999,7 @@ final class FrozenGridView: NSView {
 }
 
 final class WorksheetScrollView: NSScrollView {
+    override class var isCompatibleWithResponsiveScrolling: Bool { true }
     weak var editor: GridEditorModel?
     override func magnify(with event: NSEvent) {
         if let tv = documentView as? NSTableView, tv.editedRow >= 0 {
@@ -4602,24 +5016,35 @@ final class WorksheetScrollView: NSScrollView {
             return
         }
 
-        // Consume wheel/trackpad events locally. When this AppKit view is
-        // embedded in the SwiftUI horizontal scroll view used for multi-table
-        // mode, forwarding the event to the responder chain lets the outer
-        // pane switcher move together with the table contents. Clamp the
-        // document origin here so only this table (and its synchronized frozen
-        // regions) responds.
+        // Native 120Hz ProMotion responsive trackpad scrolling!
+        // Only intercept horizontal edge overscroll when embedded inside an outer multi-table ScrollView
+        // so the outer pane switcher doesn't steal horizontal scroll at table edges.
+        if event.hasPreciseScrollingDeltas {
+            if enclosingScrollView == nil {
+                super.scrollWheel(with: event)
+                return
+            }
+            let clip = contentView
+            let documentFrame = documentView?.frame ?? .zero
+            let maxX = max(0, documentFrame.maxX - clip.bounds.width)
+            let originX = clip.bounds.origin.x
+            let dx = event.scrollingDeltaX
+            let dy = event.scrollingDeltaY
+            let pushingPastHorizontalEdge = abs(dx) > abs(dy) && ((dx > 0 && originX <= 0.5) || (dx < 0 && originX >= maxX - 0.5))
+            if !pushingPastHorizontalEdge {
+                super.scrollWheel(with: event)
+            }
+            return
+        }
+
+        // Mouse-wheel ticks: apply crisp 4x multiplier and clamp locally
         let clip = contentView
         let documentFrame = documentView?.frame ?? .zero
         let visibleSize = clip.bounds.size
-        // The table document is offset below its pinned column header, so use
-        // its far edge instead of its size alone when clamping the final scroll.
         let maximum = NSPoint(x: max(0, documentFrame.maxX - visibleSize.width),
                               y: max(0, documentFrame.maxY - visibleSize.height))
         let origin = clip.bounds.origin
-        // Trackpad deltas are already pixel-precise; preserve their native
-        // feel. Mouse-wheel ticks need a stronger multiplier so a long table
-        // does not require many repeated notches to move between sections.
-        let multiplier: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 4.0
+        let multiplier: CGFloat = 4.0
         let target = NSPoint(
             x: min(max(0, origin.x - event.scrollingDeltaX * multiplier), maximum.x),
             y: min(max(0, origin.y - event.scrollingDeltaY * multiplier), maximum.y))
@@ -4649,9 +5074,13 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         super.init()
         scroll.editor = model
         scroll.minMagnification = 0.5; scroll.maxMagnification = 2.5
+        scroll.wantsLayer = true
+        scroll.contentView.wantsLayer = true
         table.editor = model; table.rowOffset = rows.lowerBound; table.columnOffset = columns.lowerBound
         table.delegate = self; table.dataSource = self
-        table.style = .fullWidth
+        table.wantsLayer = true
+        table.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        table.style = .plain
         table.rowHeight = 29 * model.zoom; table.intercellSpacing = NSSize(width: model.zoom, height: model.zoom)
         table.gridStyleMask = [.solidHorizontalGridLineMask, .solidVerticalGridLineMask]
         table.gridColor = NSColor.separatorColor.withAlphaComponent(0.45)
@@ -4735,7 +5164,6 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         let r = row + range.lowerBound
         field.zoomScale = model.zoom
         if c < 0 {
-            field.font = .systemFont(ofSize: 12.0 * model.zoom)
             field.isRowHeader = true
             field.isRowSelected = model.rows.contains(r)
             field.drawsBackground = false
@@ -4748,25 +5176,31 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         field.isRowHeader = false
         field.isRowSelected = false
         field.isActiveRow = model.highlightActiveRow && r == model.anchor.row
-        field.isEdited = model.changes[address] != nil
-        field.isFormulaCell = model.hasFormula(address)
-        field.isSearchMatch = model.searchMatchSet.contains(address)
-        field.isActiveSearchMatch = model.activeSearchAddress == address
+        field.isEdited = !model.changes.isEmpty && model.changes[address] != nil
+        field.isFormulaCell = !model.formulaAddresses.isEmpty && model.hasFormula(address)
+        field.isSearchMatch = !model.searchMatchSet.isEmpty && model.searchMatchSet.contains(address)
+        field.isActiveSearchMatch = !model.searchMatchSet.isEmpty && model.activeSearchAddress == address
         if model.showsFormatting {
             let style = model.resolvedCellStyle(address)
             let role = model.lubanRowRole(r)
             field.xlsxStyle = style
             field.lubanRole = role
             field.isLubanCommentCol = model.isLubanCommentColumn(c)
-            let editorPt = style?.fontSize ?? (role == .typeHeader ? 12.5 : 13.5)
-            field.font = ProSpreadsheetTextFieldCell.resolveCachedFont(
-                name: role == .typeHeader ? nil : style?.fontName,
-                size: editorPt * model.zoom,
-                bold: (style?.bold ?? false) || role == .varHeader,
-                italic: false,
-                monospaced: role == .typeHeader
-            ).font
-            if model.insertions.isEmpty, let merge = model.snapshot?.formatting.mergeRegion(at: address) {
+            if tableView.editedRow == row {
+                let editorPt = style?.fontSize ?? (role == .typeHeader ? 12.5 : 13.5)
+                let targetFont = ProSpreadsheetTextFieldCell.resolveCachedFont(
+                    name: role == .typeHeader ? nil : style?.fontName,
+                    size: editorPt * model.zoom,
+                    bold: (style?.bold ?? false) || role == .varHeader,
+                    italic: false,
+                    monospaced: role == .typeHeader
+                ).font
+                if field.font !== targetFont { field.font = targetFont }
+            }
+            if model.insertions.isEmpty,
+               let formatting = model.snapshot?.formatting,
+               !formatting.merges.isEmpty,
+               let merge = formatting.mergeRegion(at: address) {
                 field.isCoveredMergedCell = merge.origin != address
             } else {
                 field.isCoveredMergedCell = false
@@ -4776,7 +5210,10 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
             field.lubanRole = .normal
             field.isLubanCommentCol = false
             field.isCoveredMergedCell = false
-            field.font = .systemFont(ofSize: 13.5 * model.zoom)
+            if tableView.editedRow == row {
+                let targetFont = NSFont.systemFont(ofSize: 13.5 * model.zoom)
+                if field.font !== targetFont { field.font = targetFont }
+            }
         }
         field.wrapsLines = model.adaptiveRows
         field.drawsBackground = false

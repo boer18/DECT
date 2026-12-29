@@ -607,6 +607,21 @@ final class ActivityScheduleViewModel: ObservableObject {
         return true
     }
 
+    func commitDirectDrag(item: ScheduleItem, occurrence: TimelineOccurrence, mode: ScheduleDragMode, deltaDays: Int) {
+        selectedItemID = item.id
+        selectedOccurrenceID = occurrence.id
+        guard deltaDays != 0 else { return }
+        activeDrag = ScheduleActiveDrag(
+            itemID: item.id,
+            occurrenceID: occurrence.id,
+            occurrenceStart: occurrence.startDay,
+            occurrenceEnd: occurrence.endDay,
+            mode: mode,
+            deltaDays: deltaDays
+        )
+        commitActiveDrag()
+    }
+
     func commitActiveDrag() {
         guard let drag = activeDrag else { return }
         activeDrag = nil
@@ -1057,7 +1072,7 @@ final class VerticalScrollSync: ObservableObject {
             leftObserver = NotificationCenter.default.addObserver(
                 forName: NSView.boundsDidChangeNotification,
                 object: scrollView.contentView,
-                queue: .main
+                queue: nil
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.sync(from: 0) }
             }
@@ -1068,7 +1083,7 @@ final class VerticalScrollSync: ObservableObject {
             rightObserver = NotificationCenter.default.addObserver(
                 forName: NSView.boundsDidChangeNotification,
                 object: scrollView.contentView,
-                queue: .main
+                queue: nil
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.sync(from: 1) }
             }
@@ -1582,19 +1597,15 @@ struct ActivityScheduleWorkspaceView: View {
                     },
                     onDeselect: { model.clearSelection() },
                     onSelectConcurrencyDay: { day in model.inspectedConcurrencyDay = day },
-                    onDragChange: { item, occ, mode, delta in
-                        model.selectedItemID = item.id
-                        model.selectedOccurrenceID = occ.id
-                        model.activeDrag = ScheduleActiveDrag(
-                            itemID: item.id,
-                            occurrenceID: occ.id,
-                            occurrenceStart: occ.startDay,
-                            occurrenceEnd: occ.endDay,
-                            mode: mode,
-                            deltaDays: delta
-                        )
+                    onCommitDrag: { item, occ, mode, delta in
+                        model.commitDirectDrag(item: item, occurrence: occ, mode: mode, deltaDays: delta)
                     },
-                    onDragEnd: { model.commitActiveDrag() },
+                    onZoomChange: { newDayWidth in
+                        let clamped = min(48, max(16, (newDayWidth * 2).rounded() / 2))
+                        if abs(model.dayWidth - clamped) >= 0.4 {
+                            model.dayWidth = clamped
+                        }
+                    },
                     onQuickDuration: { id, days in model.setDuration(id, days: days) },
                     onTogglePermanent: { item in model.setPermanent(item.id, permanent: !item.isPermanent) },
                     onShift: { id, delta in model.moveItem(id, byDays: delta) },

@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 // MARK: - Shared Cohesive Activity Color Palette (Single Source of Truth for Sidebar & Gantt Canvas)
@@ -107,8 +108,8 @@ struct GanttTimelineCallbacks {
     let onSelect: (UUID, String) -> Void
     let onDeselect: () -> Void
     let onSelectConcurrencyDay: (ScheduleDay) -> Void
-    let onDragChange: (ScheduleItem, TimelineOccurrence, ScheduleDragMode, Int) -> Void
-    let onDragEnd: () -> Void
+    let onCommitDrag: (ScheduleItem, TimelineOccurrence, ScheduleDragMode, Int) -> Void
+    let onZoomChange: (CGFloat) -> Void
     let onQuickDuration: (UUID, Int) -> Void
     let onTogglePermanent: (ScheduleItem) -> Void
     let onShift: (UUID, Int) -> Void
@@ -117,6 +118,246 @@ struct GanttTimelineCallbacks {
     let onShield: (String) -> Void
     let onDisable: (UUID) -> Void
     let onDelete: (UUID) -> Void
+}
+
+// MARK: - Precomputed O(1) Day Render Metadata (Eliminates Per-Frame Calendar & String Allocations!)
+
+private struct GanttDayMeta {
+    let day: ScheduleDay
+    let isWeekend: Bool
+    let isMonday: Bool
+    let isToday: Bool
+    let isMajorHoliday: Bool
+    let dayNum: Int
+    let dayNumStr: String
+    let weekdayStr: String
+}
+
+private struct GanttMonthSpan {
+    let startDayIndex: Int
+    let endDayIndex: Int // exclusive
+    let title: String
+}
+
+// MARK: - CoreText CTLine Cache & Zero-Alloc CGPath Helpers for Locked 120Hz Gantt Rendering
+
+@MainActor
+private enum GanttFastText {
+    private struct LineKey: Hashable {
+        let text: String
+        let fontTag: UInt16
+        let colorTag: UInt64
+    }
+    private struct TruncKey: Hashable {
+        let base: LineKey
+        let maxWidthPx: Int
+    }
+    private struct TokenKey: Hashable {
+        let fontTag: UInt16
+        let colorTag: UInt64
+    }
+    private struct Entry {
+        let line: CTLine
+        let width: CGFloat
+    }
+
+    private static var appearanceName: NSAppearance.Name?
+    private static var lineCache: [LineKey: Entry] = [:]
+    private static var truncCache: [TruncKey: Entry] = [:]
+    private static var tokenCache: [TokenKey: CTLine] = [:]
+
+    private static func syncAppearance(_ name: NSAppearance.Name?) {
+        guard appearanceName != name else { return }
+        appearanceName = name
+        lineCache.removeAll(keepingCapacity: true)
+        truncCache.removeAll(keepingCapacity: true)
+        tokenCache.removeAll(keepingCapacity: true)
+    }
+
+    private static func entry(for text: String, font: NSFont, fontTag: UInt16, color: NSColor, colorTag: UInt64, appearance: NSAppearance.Name?) -> Entry {
+        syncAppearance(appearance)
+        let key = LineKey(text: text, fontTag: fontTag, colorTag: colorTag)
+        if let hit = lineCache[key] { return hit }
+        if lineCache.count >= 4_000 { lineCache.removeAll(keepingCapacity: true) }
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: color
+        ]))
+        let w = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let created = Entry(line: line, width: w)
+        lineCache[key] = created
+        return created
+    }
+
+    static func measureWidth(_ text: String, font: NSFont, fontTag: UInt16, color: NSColor, colorTag: UInt64, appearance: NSAppearance.Name?) -> CGFloat {
+        entry(for: text, font: font, fontTag: fontTag, color: color, colorTag: colorTag, appearance: appearance).width
+    }
+
+    static func draw(
+        _ text: String,
+        font: NSFont,
+        fontTag: UInt16,
+        color: NSColor,
+        colorTag: UInt64,
+        alignment: NSTextAlignment = .left,
+        in rect: CGRect,
+        truncate: Bool = true,
+        appearance: NSAppearance.Name?,
+        in ctx: CGContext
+    ) {
+        guard !text.isEmpty, rect.width > 1 else { return }
+        let base = entry(for: text, font: font, fontTag: fontTag, color: color, colorTag: colorTag, appearance: appearance)
+        let drawLine: CTLine
+        let drawWidth: CGFloat
+
+        if !truncate || base.width <= rect.width + 0.5 {
+            drawLine = base.line
+            drawWidth = base.width
+        } else {
+            let tKey = TruncKey(base: LineKey(text: text, fontTag: fontTag, colorTag: colorTag), maxWidthPx: Int(rect.width.rounded(.down)))
+            if let hit = truncCache[tKey] {
+                drawLine = hit.line
+                drawWidth = hit.width
+            } else {
+                if truncCache.count >= 2_000 { truncCache.removeAll(keepingCapacity: true) }
+                let tokKey = TokenKey(fontTag: fontTag, colorTag: colorTag)
+                let tok: CTLine
+                if let hitTok = tokenCache[tokKey] {
+                    tok = hitTok
+                } else {
+                    if tokenCache.count >= 256 { tokenCache.removeAll(keepingCapacity: true) }
+                    tok = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [
+                        .font: font,
+                        .foregroundColor: color
+                    ]))
+                    tokenCache[tokKey] = tok
+                }
+                if let truncated = CTLineCreateTruncatedLine(base.line, Double(rect.width), .end, tok) {
+                    let tw = CGFloat(CTLineGetTypographicBounds(truncated, nil, nil, nil))
+                    truncCache[tKey] = Entry(line: truncated, width: tw)
+                    drawLine = truncated
+                    drawWidth = tw
+                } else {
+                    drawLine = base.line
+                    drawWidth = base.width
+                }
+            }
+        }
+
+        let x: CGFloat
+        switch alignment {
+        case .center:
+            x = rect.minX + floor((rect.width - drawWidth) * 0.5)
+        case .right:
+            x = rect.maxX - drawWidth
+        default:
+            x = rect.minX
+        }
+        let asc = font.ascender
+        let lineH = ceil(asc - font.descender + font.leading)
+        let baselineY = rect.minY + floor((rect.height - lineH) * 0.5) + asc
+
+        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        ctx.textPosition = CGPoint(x: x, y: baselineY)
+        CTLineDraw(drawLine, ctx)
+    }
+
+    static func colorTag(_ color: NSColor) -> UInt64 {
+        guard let rgb = color.usingColorSpace(.sRGB) else { return UInt64(bitPattern: Int64(color.hash)) }
+        let r = UInt64(max(0, min(255, Int((rgb.redComponent * 255).rounded()))))
+        let g = UInt64(max(0, min(255, Int((rgb.greenComponent * 255).rounded()))))
+        let b = UInt64(max(0, min(255, Int((rgb.blueComponent * 255).rounded()))))
+        let a = UInt64(max(0, min(255, Int((rgb.alphaComponent * 255).rounded()))))
+        return 0x8000_0000_0000 | (r << 24) | (g << 16) | (b << 8) | a
+    }
+
+    static func roundedPath(_ rect: CGRect, radius: CGFloat) -> CGPath {
+        let r = min(radius, min(rect.width, rect.height) * 0.5)
+        return CGPath(roundedRect: rect, cornerWidth: max(0, r), cornerHeight: max(0, r), transform: nil)
+    }
+}
+
+private final class GanttWindowCalendarCache {
+    let windowStart: ScheduleDay
+    let totalDays: Int
+    let majorHolidayDays: Set<ScheduleDay>
+    let today: ScheduleDay
+    let days: [GanttDayMeta]
+    let months: [GanttMonthSpan]
+
+    init(windowStart: ScheduleDay, totalDays: Int, majorHolidayDays: Set<ScheduleDay>) {
+        self.windowStart = windowStart
+        self.totalDays = totalDays
+        self.majorHolidayDays = majorHolidayDays
+        let todayDay = ScheduleDay.today
+        self.today = todayDay
+
+        var list: [GanttDayMeta] = []
+        list.reserveCapacity(max(0, totalDays))
+        var monthList: [GanttMonthSpan] = []
+
+        var curMonthYear = -1
+        var curMonthNum = -1
+        var curMonthStart = 0
+
+        for i in 0..<max(0, totalDays) {
+            let d = windowStart.addingDays(i)
+            let c = d.components
+            let iso = d.isoWeekday
+            if c.year != curMonthYear || c.month != curMonthNum {
+                if curMonthYear >= 0 {
+                    monthList.append(GanttMonthSpan(
+                        startDayIndex: curMonthStart,
+                        endDayIndex: i,
+                        title: "\(curMonthYear)年\(curMonthNum)月"
+                    ))
+                }
+                curMonthYear = c.year
+                curMonthNum = c.month
+                curMonthStart = i
+            }
+            list.append(GanttDayMeta(
+                day: d,
+                isWeekend: iso >= 6,
+                isMonday: iso == 1,
+                isToday: d == todayDay,
+                isMajorHoliday: majorHolidayDays.contains(d),
+                dayNum: c.day,
+                dayNumStr: "\(c.day)",
+                weekdayStr: d.weekdayShortZH
+            ))
+        }
+        if curMonthYear >= 0 && totalDays > curMonthStart {
+            monthList.append(GanttMonthSpan(
+                startDayIndex: curMonthStart,
+                endDayIndex: totalDays,
+                title: "\(curMonthYear)年\(curMonthNum)月"
+            ))
+        }
+        self.days = list
+        self.months = monthList
+    }
+}
+
+private final class GanttScrollView: NSScrollView {
+    override class var isCompatibleWithResponsiveScrolling: Bool { true }
+    var currentDayWidth: (() -> CGFloat)?
+    var onZoomChange: ((CGFloat) -> Void)?
+
+    override func magnify(with event: NSEvent) {
+        guard let cur = currentDayWidth?() else { return }
+        onZoomChange?(cur * (1 + event.magnification))
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
+            if let cur = currentDayWidth?() {
+                onZoomChange?(cur * exp(event.scrollingDeltaY * 0.012))
+            }
+            return
+        }
+        super.scrollWheel(with: event)
+    }
 }
 
 // MARK: - SwiftUI Bridge for Native AppKit 120fps Gantt Board
@@ -141,7 +382,7 @@ struct GanttTimelineRepresentable: NSViewRepresentable {
 final class GanttTimelineContainerView: NSView {
     private let rulerView = GanttRulerNSView()
     private let holidayView = GanttHolidayNSView()
-    private let scrollView = NSScrollView()
+    private let scrollView = GanttScrollView()
     private let canvasView = GanttCanvasNSView()
     private let concurrencyView = GanttConcurrencyNSView()
 
@@ -154,7 +395,10 @@ final class GanttTimelineContainerView: NSView {
     private weak var scrollSync: VerticalScrollSync?
     private var scrollObserver: NSObjectProtocol?
     private var lastWindowStart: ScheduleDay
+    private var lastTotalDays: Int
     private var lastDayWidth: CGFloat
+    private var lastDailyCounts: [ScheduleDay: Int] = [:]
+    private var calendarCache: GanttWindowCalendarCache
 
     override var isFlipped: Bool { true }
 
@@ -163,9 +407,16 @@ final class GanttTimelineContainerView: NSView {
         self.callbacks = callbacks
         self.scrollSync = scrollSync
         self.lastWindowStart = payload.windowStart
+        self.lastTotalDays = payload.totalDays
         self.lastDayWidth = payload.dayWidth
+        self.calendarCache = GanttWindowCalendarCache(
+            windowStart: payload.windowStart,
+            totalDays: payload.totalDays,
+            majorHolidayDays: payload.majorHolidayDays
+        )
         super.init(frame: .zero)
         clipsToBounds = true
+        wantsLayer = true
 
         for div in [divTop1, divTop2, divBottom] {
             div.wantsLayer = true
@@ -173,10 +424,14 @@ final class GanttTimelineContainerView: NSView {
             addSubview(div)
         }
 
-        rulerView.clipsToBounds = true
-        holidayView.clipsToBounds = true
-        concurrencyView.clipsToBounds = true
+        for v in [rulerView, holidayView, concurrencyView, canvasView] as [NSView] {
+            v.clipsToBounds = true
+            v.wantsLayer = true
+            v.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        }
 
+        scrollView.wantsLayer = true
+        scrollView.contentView.wantsLayer = true
         scrollView.hasHorizontalScroller = true
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
@@ -185,6 +440,8 @@ final class GanttTimelineContainerView: NSView {
         scrollView.backgroundColor = .textBackgroundColor
         scrollView.documentView = canvasView
         scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.currentDayWidth = { [weak self] in self?.payload.dayWidth ?? 28 }
+        scrollView.onZoomChange = { [weak self] w in self?.callbacks.onZoomChange(w) }
 
         addSubview(rulerView)
         addSubview(holidayView)
@@ -194,13 +451,13 @@ final class GanttTimelineContainerView: NSView {
         scrollObserver = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
             object: scrollView.contentView,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.handleHorizontalScroll() }
         }
 
         scrollSync.register(scrollView: scrollView, side: 1)
-        applyPayload(resetHorizontalScroll: false, preserveZoomCenter: false)
+        applyPayload(resetHorizontalScroll: false, forceHeaderRedraw: true)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -240,20 +497,31 @@ final class GanttTimelineContainerView: NSView {
 
     func update(payload: GanttTimelineRenderPayload, callbacks: GanttTimelineCallbacks, scrollSync: VerticalScrollSync) {
         let windowMoved = (payload.windowStart != lastWindowStart)
+        let daysChanged = (payload.totalDays != lastTotalDays)
         let zoomed = (payload.dayWidth != lastDayWidth)
         let oldDayWidth = lastDayWidth
         self.payload = payload
         self.callbacks = callbacks
         self.scrollSync = scrollSync
         self.lastWindowStart = payload.windowStart
+        self.lastTotalDays = payload.totalDays
         self.lastDayWidth = payload.dayWidth
+        if calendarCache.windowStart != payload.windowStart ||
+            calendarCache.totalDays != payload.totalDays ||
+            calendarCache.majorHolidayDays != payload.majorHolidayDays {
+            calendarCache = GanttWindowCalendarCache(
+                windowStart: payload.windowStart,
+                totalDays: payload.totalDays,
+                majorHolidayDays: payload.majorHolidayDays
+            )
+        }
         scrollSync.register(scrollView: scrollView, side: 1)
 
         let oldCenterDayOffset: CGFloat? = zoomed && oldDayWidth > 0
             ? (scrollView.contentView.bounds.origin.x + scrollView.contentView.bounds.width * 0.5) / oldDayWidth
             : nil
 
-        applyPayload(resetHorizontalScroll: windowMoved, preserveZoomCenter: false)
+        applyPayload(resetHorizontalScroll: windowMoved, forceHeaderRedraw: windowMoved || daysChanged || zoomed)
 
         if let centerDay = oldCenterDayOffset, !windowMoved {
             let maxScrollX = max(0, canvasView.frame.width - scrollView.contentView.bounds.width)
@@ -265,13 +533,14 @@ final class GanttTimelineContainerView: NSView {
         }
     }
 
-    private func applyPayload(resetHorizontalScroll: Bool, preserveZoomCenter: Bool) {
+    private func applyPayload(resetHorizontalScroll: Bool, forceHeaderRedraw: Bool) {
+        rulerView.calendarCache = calendarCache
         rulerView.windowStart = payload.windowStart
         rulerView.totalDays = payload.totalDays
         rulerView.dayWidth = payload.dayWidth
         rulerView.onBlankClick = callbacks.onDeselect
 
-        holidayView.update(
+        let holidayDirty = holidayView.update(
             windowStart: payload.windowStart,
             totalDays: payload.totalDays,
             dayWidth: payload.dayWidth,
@@ -279,6 +548,8 @@ final class GanttTimelineContainerView: NSView {
             onBlankClick: callbacks.onDeselect
         )
 
+        let countsChanged = forceHeaderRedraw || (lastDailyCounts != payload.dailyCounts)
+        lastDailyCounts = payload.dailyCounts
         concurrencyView.windowStart = payload.windowStart
         concurrencyView.totalDays = payload.totalDays
         concurrencyView.dayWidth = payload.dayWidth
@@ -286,6 +557,7 @@ final class GanttTimelineContainerView: NSView {
         concurrencyView.onBlankClick = callbacks.onDeselect
         concurrencyView.onSelectDay = callbacks.onSelectConcurrencyDay
 
+        canvasView.calendarCache = calendarCache
         canvasView.payload = payload
         canvasView.callbacks = callbacks
 
@@ -298,13 +570,14 @@ final class GanttTimelineContainerView: NSView {
         }
 
         let ox = scrollView.contentView.bounds.origin.x
+        let scrollShifted = abs(rulerView.scrollOffsetX - ox) > 0.25
         rulerView.scrollOffsetX = ox
         holidayView.scrollOffsetX = ox
         concurrencyView.scrollOffsetX = ox
 
-        rulerView.needsDisplay = true
-        holidayView.needsDisplay = true
-        concurrencyView.needsDisplay = true
+        if forceHeaderRedraw || scrollShifted { rulerView.needsDisplay = true }
+        if forceHeaderRedraw || holidayDirty || scrollShifted { holidayView.needsDisplay = true }
+        if countsChanged || scrollShifted { concurrencyView.needsDisplay = true }
         canvasView.needsDisplay = true
     }
 
@@ -335,11 +608,21 @@ final class GanttTimelineContainerView: NSView {
 // MARK: - Top Date Ruler NSView (Draws ONLY Visible Days!)
 
 private final class GanttRulerNSView: NSView {
+    override class var isCompatibleWithResponsiveScrolling: Bool { true }
+    var calendarCache: GanttWindowCalendarCache?
     var windowStart: ScheduleDay = ScheduleDay.today
     var totalDays: Int = 180
     var dayWidth: CGFloat = 28
     var scrollOffsetX: CGFloat = 0
     var onBlankClick: (() -> Void)?
+
+    private static let monthFont = NSFont.systemFont(ofSize: 14, weight: .bold)
+    private static let dayRegLarge = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+    private static let dayBoldLarge = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+    private static let dayRegSmall = NSFont.systemFont(ofSize: 12, weight: .medium)
+    private static let dayBoldSmall = NSFont.systemFont(ofSize: 12, weight: .bold)
+    private static let wkRegFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+    private static let wkBoldFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
@@ -364,76 +647,54 @@ private final class GanttRulerNSView: NSView {
         NSColor.windowBackgroundColor.setFill()
         ctx.fill(CGRect(x: 0, y: dayTop, width: w, height: dayH))
 
-        guard totalDays > 0, dayWidth > 0 else { return }
+        guard let cache = calendarCache, totalDays > 0, dayWidth > 0 else { return }
         let firstDay = max(0, Int(floor((dirtyRect.minX + scrollOffsetX) / dayWidth)) - 1)
-        let lastDay = min(totalDays - 1, Int(ceil((dirtyRect.maxX + scrollOffsetX) / dayWidth)) + 1)
+        let lastDay = min(cache.days.count - 1, Int(ceil((dirtyRect.maxX + scrollOffsetX) / dayWidth)) + 1)
         guard firstDay <= lastDay else { return }
 
-        let today = ScheduleDay.today
-
-        // 1. Visible month headers
-        let monthAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 14, weight: .bold),
-            .foregroundColor: NSColor.labelColor
-        ]
-        var cursor = firstDay
-        // Walk back to start of month of firstDay so pinned month label stays neat
-        let firstC = windowStart.addingDays(firstDay).components
-        while cursor > 0 {
-            let prevC = windowStart.addingDays(cursor - 1).components
-            if prevC.year != firstC.year || prevC.month != firstC.month { break }
-            cursor -= 1
-        }
-        while cursor <= lastDay {
-            let c = windowStart.addingDays(cursor).components
-            var count = 1
-            while cursor + count < totalDays {
-                let nc = windowStart.addingDays(cursor + count).components
-                if nc.year != c.year || nc.month != c.month { break }
-                count += 1
-            }
-            let spanStartX = CGFloat(cursor) * dayWidth - scrollOffsetX
-            let spanEndX = CGFloat(cursor + count) * dayWidth - scrollOffsetX
+        // 1. Visible month headers (precomputed O(1) month spans + CoreText CTLine cache!)
+        let appName = effectiveAppearance.name
+        NSColor.separatorColor.setFill()
+        for span in cache.months {
+            guard span.endDayIndex > firstDay && span.startDayIndex <= lastDay else { continue }
+            let spanStartX = CGFloat(span.startDayIndex) * dayWidth - scrollOffsetX
+            let spanEndX = CGFloat(span.endDayIndex) * dayWidth - scrollOffsetX
             let labelX = max(8, spanStartX + 8)
-            let monthTitle = "\(c.year)年\(c.month)月" as NSString
-            let monthWidth = monthTitle.size(withAttributes: monthAttrs).width
+            let monthWidth = GanttFastText.measureWidth(span.title, font: Self.monthFont, fontTag: 10, color: .labelColor, colorTag: 1, appearance: appName)
             if labelX + monthWidth + 8 <= spanEndX {
-                monthTitle.draw(at: NSPoint(x: labelX, y: 4.5), withAttributes: monthAttrs)
+                GanttFastText.draw(span.title, font: Self.monthFont, fontTag: 10, color: .labelColor, colorTag: 1, alignment: .left, in: CGRect(x: labelX, y: 2, width: monthWidth + 2, height: monthH - 4), truncate: false, appearance: appName, in: ctx)
             }
             NSColor.separatorColor.setFill()
             ctx.fill(CGRect(x: spanEndX - 0.5, y: 0, width: 1, height: monthH))
-            cursor += count
         }
 
-        // 2. Visible day ticks + numbers + weekdays
-        let dayFontSize: CGFloat = dayWidth >= 24 ? 13.5 : 12
-        let dayRegFont = NSFont.systemFont(ofSize: dayFontSize, weight: .medium)
-        let dayBoldFont = NSFont.systemFont(ofSize: dayFontSize, weight: .bold)
-        let wkRegFont = NSFont.systemFont(ofSize: 12, weight: .regular)
-        let wkBoldFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        let centerPara = NSMutableParagraphStyle()
-        centerPara.alignment = .center
+        // 2. Visible day ticks + numbers + weekdays (precomputed O(1) lookup + CoreText CTLine cache!)
+        let useLarge = dayWidth >= 24
+        let dayRegFont = useLarge ? Self.dayRegLarge : Self.dayRegSmall
+        let dayBoldFont = useLarge ? Self.dayBoldLarge : Self.dayBoldSmall
+        let dayRegTag: UInt16 = useLarge ? 11 : 13
+        let dayBoldTag: UInt16 = useLarge ? 12 : 14
+        let wkWeekendColor = NSColor.systemOrange.withAlphaComponent(0.9)
 
         let weekendFill = NSColor.secondaryLabelColor.withAlphaComponent(0.08)
         let todayFill = NSColor.systemRed.withAlphaComponent(0.20)
         let monLine = NSColor.secondaryLabelColor.withAlphaComponent(0.35)
         let minorLine = NSColor.secondaryLabelColor.withAlphaComponent(0.18)
 
+        let showEveryDay = dayWidth >= 20
         for i in firstDay...lastDay {
-            let day = windowStart.addingDays(i)
+            let meta = cache.days[i]
             let x = CGFloat(i) * dayWidth - scrollOffsetX
-            let isToday = (day == today)
-            let isMon = (day.isoWeekday == 1)
 
-            if isToday {
+            if meta.isToday {
                 todayFill.setFill()
                 ctx.fill(CGRect(x: x, y: dayTop, width: dayWidth, height: dayH))
-            } else if day.isWeekend {
+            } else if meta.isWeekend {
                 weekendFill.setFill()
                 ctx.fill(CGRect(x: x, y: dayTop, width: dayWidth, height: dayH))
             }
 
-            if isMon {
+            if meta.isMonday {
                 monLine.setFill()
                 ctx.fill(CGRect(x: x, y: dayTop, width: 1, height: dayH))
             } else {
@@ -441,24 +702,38 @@ private final class GanttRulerNSView: NSView {
                 ctx.fill(CGRect(x: x, y: h - 6, width: 0.5, height: 6))
             }
 
-            let dNum = day.day
-            if dayWidth >= 20 || isMon || dNum == 1 || isToday {
-                let color: NSColor = isToday ? .systemRed : (day.isWeekend ? .systemOrange : .labelColor)
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: (isToday || isMon) ? dayBoldFont : dayRegFont,
-                    .foregroundColor: color,
-                    .paragraphStyle: centerPara
-                ]
-                ("\(dNum)" as NSString).draw(in: CGRect(x: x, y: dayTop + 2, width: dayWidth, height: 17), withAttributes: attrs)
+            if showEveryDay || meta.isMonday || meta.dayNum == 1 || meta.isToday {
+                let isBold = meta.isToday || meta.isMonday
+                let fg: NSColor = meta.isToday ? .systemRed : (meta.isMonday ? .labelColor : (meta.isWeekend ? .systemOrange : .labelColor))
+                let fgTag: UInt64 = meta.isToday ? 2 : (meta.isMonday ? 1 : (meta.isWeekend ? 3 : 1))
+                GanttFastText.draw(
+                    meta.dayNumStr,
+                    font: isBold ? dayBoldFont : dayRegFont,
+                    fontTag: isBold ? dayBoldTag : dayRegTag,
+                    color: fg,
+                    colorTag: fgTag,
+                    alignment: .center,
+                    in: CGRect(x: x, y: dayTop + 2, width: dayWidth, height: 17),
+                    truncate: false,
+                    appearance: appName,
+                    in: ctx
+                )
             }
-            if dayWidth >= 20 {
-                let color: NSColor = isToday ? .systemRed : (day.isWeekend ? NSColor.systemOrange.withAlphaComponent(0.9) : .secondaryLabelColor)
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: isToday ? wkBoldFont : wkRegFont,
-                    .foregroundColor: color,
-                    .paragraphStyle: centerPara
-                ]
-                (day.weekdayShortZH as NSString).draw(in: CGRect(x: x, y: dayTop + 19, width: dayWidth, height: 16), withAttributes: attrs)
+            if showEveryDay {
+                let fg: NSColor = meta.isToday ? .systemRed : (meta.isWeekend ? wkWeekendColor : .secondaryLabelColor)
+                let fgTag: UInt64 = meta.isToday ? 2 : (meta.isWeekend ? 4 : 5)
+                GanttFastText.draw(
+                    meta.weekdayStr,
+                    font: meta.isToday ? Self.wkBoldFont : Self.wkRegFont,
+                    fontTag: meta.isToday ? 16 : 15,
+                    color: fg,
+                    colorTag: fgTag,
+                    alignment: .center,
+                    in: CGRect(x: x, y: dayTop + 19, width: dayWidth, height: 16),
+                    truncate: false,
+                    appearance: appName,
+                    in: ctx
+                )
             }
         }
     }
@@ -494,18 +769,23 @@ private final class GanttHolidayNSView: NSView {
     private var trackingAreaRef: NSTrackingArea?
     private var hoveredPillID: String?
 
+    override class var isCompatibleWithResponsiveScrolling: Bool { true }
+    private static let majorFont = NSFont.systemFont(ofSize: 12.5, weight: .bold)
+    private static let minorFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
 
-    func update(windowStart: ScheduleDay, totalDays: Int, dayWidth: CGFloat, holidays: [USHoliday], onBlankClick: @escaping () -> Void) {
+    @discardableResult
+    func update(windowStart: ScheduleDay, totalDays: Int, dayWidth: CGFloat, holidays: [USHoliday], onBlankClick: @escaping () -> Void) -> Bool {
         self.onBlankClick = onBlankClick
         let changed = (self.windowStart != windowStart) || (self.totalDays != totalDays) || (self.dayWidth != dayWidth) || (self.holidays != holidays)
-        guard changed else { return }
+        guard changed else { return false }
         self.windowStart = windowStart
         self.totalDays = totalDays
         self.dayWidth = dayWidth
         self.holidays = holidays
         recomputeLayout()
+        return true
     }
 
     private func recomputeLayout() {
@@ -613,18 +893,16 @@ private final class GanttHolidayNSView: NSView {
         let visMinX = dirtyRect.minX + scrollOffsetX - 20
         let visMaxX = dirtyRect.maxX + scrollOffsetX + 20
 
-        let majorFill = NSColor.systemOrange.withAlphaComponent(0.22)
-        let majorStroke = NSColor.systemOrange.withAlphaComponent(0.55)
+        let majorFill = NSColor.systemOrange.withAlphaComponent(0.22).cgColor
+        let majorStroke = NSColor.systemOrange.withAlphaComponent(0.55).cgColor
         let majorText = NSColor(calibratedRed: 0.62, green: 0.34, blue: 0.02, alpha: 1)
-        let minorFill = NSColor.secondaryLabelColor.withAlphaComponent(0.12)
-        let minorStroke = NSColor.secondaryLabelColor.withAlphaComponent(0.28)
+        let minorFill = NSColor.secondaryLabelColor.withAlphaComponent(0.12).cgColor
+        let minorStroke = NSColor.secondaryLabelColor.withAlphaComponent(0.28).cgColor
         let tickColor = NSColor.systemOrange.withAlphaComponent(0.52)
 
-        let majorFont = NSFont.systemFont(ofSize: 12.5, weight: .bold)
-        let minorFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        let centerPara = NSMutableParagraphStyle()
-        centerPara.alignment = .center
-        centerPara.lineBreakMode = .byTruncatingTail
+        let majorFont = Self.majorFont
+        let minorFont = Self.minorFont
+        let appName = effectiveAppearance.name
 
         for pill in placedPills {
             guard pill.x + pill.width >= visMinX && pill.x <= visMaxX else { continue }
@@ -637,20 +915,28 @@ private final class GanttHolidayNSView: NSView {
                 ctx.fill(CGRect(x: ax - scrollOffsetX - 0.5, y: 0, width: 1.5, height: tickH))
             }
 
-            let path = NSBezierPath(roundedRect: screenRect, xRadius: 5, yRadius: 5)
-            (pill.isMajor ? majorFill : minorFill).setFill()
-            path.fill()
-            (pill.isMajor ? majorStroke : minorStroke).setStroke()
-            path.lineWidth = 1
-            path.stroke()
+            let pillPath = GanttFastText.roundedPath(screenRect, radius: 5)
+            ctx.setFillColor(pill.isMajor ? majorFill : minorFill)
+            ctx.addPath(pillPath)
+            ctx.fillPath()
+            ctx.setStrokeColor(pill.isMajor ? majorStroke : minorStroke)
+            ctx.setLineWidth(1)
+            ctx.addPath(pillPath)
+            ctx.strokePath()
 
             let text = pill.isMajor ? "★ \(pill.label)" : pill.label
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: pill.isMajor ? majorFont : minorFont,
-                .foregroundColor: pill.isMajor ? majorText : NSColor.secondaryLabelColor,
-                .paragraphStyle: centerPara
-            ]
-            (text as NSString).draw(in: CGRect(x: screenRect.minX + 3, y: screenRect.minY + 2, width: screenRect.width - 6, height: 17), withAttributes: attrs)
+            GanttFastText.draw(
+                text,
+                font: pill.isMajor ? majorFont : minorFont,
+                fontTag: pill.isMajor ? 20 : 21,
+                color: pill.isMajor ? majorText : .secondaryLabelColor,
+                colorTag: pill.isMajor ? 6 : 5,
+                alignment: .center,
+                in: CGRect(x: screenRect.minX + 3, y: screenRect.minY + 1, width: screenRect.width - 6, height: screenRect.height - 2),
+                truncate: true,
+                appearance: appName,
+                in: ctx
+            )
         }
     }
 }
@@ -658,6 +944,10 @@ private final class GanttHolidayNSView: NSView {
 // MARK: - Bottom Concurrency Heatmap Strip NSView (Draws ONLY Visible Days!)
 
 private final class GanttConcurrencyNSView: NSView {
+    override class var isCompatibleWithResponsiveScrolling: Bool { true }
+    private static let boldFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
+    private static let semiFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+
     var windowStart: ScheduleDay = ScheduleDay.today
     var totalDays: Int = 180
     var dayWidth: CGFloat = 28
@@ -695,13 +985,12 @@ private final class GanttConcurrencyNSView: NSView {
         guard firstDay <= lastDay else { return }
 
         let h = bounds.height
-        let greenFill = NSColor.systemGreen.withAlphaComponent(0.34)
-        let orangeFill = NSColor.systemOrange.withAlphaComponent(0.48)
-        let redFill = NSColor.systemRed.withAlphaComponent(0.78)
-        let boldFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
-        let semiFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
-        let centerPara = NSMutableParagraphStyle()
-        centerPara.alignment = .center
+        let greenFill = NSColor.systemGreen.withAlphaComponent(0.34).cgColor
+        let orangeFill = NSColor.systemOrange.withAlphaComponent(0.48).cgColor
+        let redFill = NSColor.systemRed.withAlphaComponent(0.78).cgColor
+        let boldFont = Self.boldFont
+        let semiFont = Self.semiFont
+        let appName = effectiveAppearance.name
 
         for i in firstDay...lastDay {
             let day = windowStart.addingDays(i)
@@ -709,17 +998,23 @@ private final class GanttConcurrencyNSView: NSView {
             guard c > 0 else { continue }
             let x = CGFloat(i) * dayWidth - scrollOffsetX
             let rect = CGRect(x: x + 1, y: 4, width: max(2, dayWidth - 2), height: h - 8)
-            let fill = c >= 3 ? redFill : (c == 2 ? orangeFill : greenFill)
-            fill.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
+            ctx.setFillColor(c >= 3 ? redFill : (c == 2 ? orangeFill : greenFill))
+            ctx.addPath(GanttFastText.roundedPath(rect, radius: 4))
+            ctx.fillPath()
 
             if dayWidth >= 16 {
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: c >= 3 ? boldFont : semiFont,
-                    .foregroundColor: c >= 3 ? NSColor.white : NSColor.labelColor,
-                    .paragraphStyle: centerPara
-                ]
-                ("\(c)" as NSString).draw(in: CGRect(x: x, y: (h - 17) / 2, width: dayWidth, height: 17), withAttributes: attrs)
+                GanttFastText.draw(
+                    "\(c)",
+                    font: c >= 3 ? boldFont : semiFont,
+                    fontTag: c >= 3 ? 25 : 26,
+                    color: c >= 3 ? .white : .labelColor,
+                    colorTag: c >= 3 ? 7 : 1,
+                    alignment: .center,
+                    in: CGRect(x: x, y: 2, width: dayWidth, height: h - 4),
+                    truncate: false,
+                    appearance: appName,
+                    in: ctx
+                )
             }
         }
     }
@@ -728,10 +1023,26 @@ private final class GanttConcurrencyNSView: NSView {
 // MARK: - Main 2D Gantt Canvas NSView (DirtyRect-Culled Grid + ALL Bars + Native Drag/Resize/Click/ContextMenu!)
 
 private final class GanttCanvasNSView: NSView {
+    override class var isCompatibleWithResponsiveScrolling: Bool { true }
     private enum CursorKind: Equatable { case arrow, openHand, resizeLR, pointingHand }
 
+    var calendarCache: GanttWindowCalendarCache?
     var payload: GanttTimelineRenderPayload?
     var callbacks: GanttTimelineCallbacks?
+
+    private static let outsidePillFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+    private static let extFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    private static let permBadgeFont = NSFont.systemFont(ofSize: 11.5, weight: .bold)
+    private static let permNameFont = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+    private static let permSinceFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+    private static let permTailFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+    private static let compactLargeFont = NSFont.systemFont(ofSize: 12.5, weight: .bold)
+    private static let compactSmallFont = NSFont.systemFont(ofSize: 11.5, weight: .bold)
+    private static let barTitleMedFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private static let barTitleLargeFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
+    private static let barDateFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+    private static let barEchoFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private static let arrowGlyphFont = NSFont.systemFont(ofSize: 11, weight: .bold)
 
     private let edgeWidth: CGFloat = 10
     private var trackingAreaRef: NSTrackingArea?
@@ -743,12 +1054,48 @@ private final class GanttCanvasNSView: NSView {
     private var didMoveBeyondThreshold = false
     private var dragMode: ScheduleDragMode = .move
     private var startScreenX: CGFloat = 0
-    private var lastReportedDelta: Int = 0
+    private var localDragRawDx: CGFloat = 0
+    private var localDragDeltaDays: Int = 0
     private var pushedCursor = false
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func isAffectedByLocalDrag(_ item: ScheduleItem) -> Bool {
+        guard didMoveBeyondThreshold, let dragged = activeBar?.item else { return false }
+        if item.id == dragged.id { return true }
+        return dragMode == .move &&
+            item.tableKind == .newActivity &&
+            item.groupID > 0 &&
+            item.groupType.caseInsensitiveCompare("Loop") == .orderedSame &&
+            dragged.tableKind == .newActivity &&
+            dragged.groupID == item.groupID &&
+            dragged.groupType.caseInsensitiveCompare("Loop") == .orderedSame
+    }
+
+    private func invalidateAffectedDragRows() {
+        guard let payload, let dragged = activeBar?.item else { return }
+        let rowStride = payload.rowHeight + 1
+        let vis = visibleRect
+        for (idx, lane) in payload.lanes.enumerated() {
+            let matches = lane.bars.contains { bar in
+                bar.item.id == dragged.id || (
+                    dragMode == .move &&
+                    bar.item.tableKind == .newActivity &&
+                    bar.item.groupID > 0 &&
+                    bar.item.groupType.caseInsensitiveCompare("Loop") == .orderedSame &&
+                    dragged.tableKind == .newActivity &&
+                    dragged.groupID == bar.item.groupID &&
+                    dragged.groupType.caseInsensitiveCompare("Loop") == .orderedSame
+                )
+            }
+            if matches {
+                let rowRect = CGRect(x: vis.minX, y: CGFloat(idx) * rowStride - 2, width: vis.width, height: rowStride + 4)
+                setNeedsDisplay(rowRect)
+            }
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -862,7 +1209,8 @@ private final class GanttCanvasNSView: NSView {
             wasAlreadySelectedAtMouseDown = bar.isExactSelected
             didMoveBeyondThreshold = false
             startScreenX = NSEvent.mouseLocation.x
-            lastReportedDelta = 0
+            localDragRawDx = 0
+            localDragDeltaDays = 0
             if !wasAlreadySelectedAtMouseDown {
                 callbacks?.onSelect(bar.item.id, bar.occurrence.id)
             }
@@ -870,7 +1218,7 @@ private final class GanttCanvasNSView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let bar = activeBar, let payload else { return }
+        guard activeBar != nil, let payload else { return }
         let dx = NSEvent.mouseLocation.x - startScreenX
         if !didMoveBeyondThreshold {
             guard abs(dx) >= 3 else { return }
@@ -879,29 +1227,38 @@ private final class GanttCanvasNSView: NSView {
             cursor.push()
             pushedCursor = true
         }
-        let deltaDays = Int((dx / max(1, payload.dayWidth)).rounded())
-        if deltaDays != lastReportedDelta {
-            lastReportedDelta = deltaDays
-            callbacks?.onDragChange(bar.item, bar.occurrence, dragMode, deltaDays)
-        }
+        // Pure-AppKit 120Hz local preview: ZERO SwiftUI body rebuilds while dragging!
+        localDragRawDx = dx
+        localDragDeltaDays = Int((dx / max(1, payload.dayWidth)).rounded())
+        invalidateAffectedDragRows()
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard activeBar != nil else { return }
-        activeBar = nil
+        guard let bar = activeBar else { return }
+        let hadDrag = didMoveBeyondThreshold
+        let mode = dragMode
+        let finalDelta = localDragDeltaDays
+        let wasSelected = wasAlreadySelectedAtMouseDown
+
         if pushedCursor {
             NSCursor.pop()
             pushedCursor = false
         }
-        let hadDrag = didMoveBeyondThreshold
+        invalidateAffectedDragRows()
+        activeBar = nil
         didMoveBeyondThreshold = false
+        localDragRawDx = 0
+        localDragDeltaDays = 0
+        wasAlreadySelectedAtMouseDown = false
+
         if hadDrag {
-            callbacks?.onDragEnd()
-        } else if wasAlreadySelectedAtMouseDown {
+            if finalDelta != 0 {
+                callbacks?.onCommitDrag(bar.item, bar.occurrence, mode, finalDelta)
+            }
+        } else if wasSelected {
             // Clicking an already-selected bar without dragging toggles selection OFF!
             callbacks?.onDeselect()
         }
-        wasAlreadySelectedAtMouseDown = false
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -977,10 +1334,10 @@ private final class GanttCanvasNSView: NSView {
         let rowH = payload.rowHeight
         let rowStride = rowH + 1
 
-        // 1. Visible vertical grid (ONLY days inside dirtyRect!)
+        // 1. Visible vertical grid (ONLY days inside dirtyRect, O(1) cached lookup!)
         let firstDay = max(0, Int(floor(dirtyRect.minX / dw)) - 1)
         let lastDay = min(payload.totalDays - 1, Int(ceil(dirtyRect.maxX / dw)) + 1)
-        let today = ScheduleDay.today
+        let dayMetas = calendarCache?.days
 
         let weekendFill = NSColor.secondaryLabelColor.withAlphaComponent(0.05)
         let holidayFill = NSColor.systemOrange.withAlphaComponent(0.07)
@@ -989,15 +1346,15 @@ private final class GanttCanvasNSView: NSView {
         let dayColor = NSColor.secondaryLabelColor.withAlphaComponent(0.07)
         let todayColor = NSColor.systemRed.withAlphaComponent(0.60)
 
-        if firstDay <= lastDay {
+        if firstDay <= lastDay, let dayMetas, dayMetas.count > lastDay {
             for i in firstDay...lastDay {
-                let day = payload.windowStart.addingDays(i)
+                let meta = dayMetas[i]
                 let x = CGFloat(i) * dw
-                if day.isWeekend {
+                if meta.isWeekend {
                     weekendFill.setFill()
                     ctx.fill(CGRect(x: x, y: dirtyRect.minY, width: dw, height: dirtyRect.height))
                 }
-                if payload.majorHolidayDays.contains(day) {
+                if meta.isMajorHoliday {
                     holidayFill.setFill()
                     ctx.fill(CGRect(x: x, y: dirtyRect.minY, width: dw, height: dirtyRect.height))
                     ctx.saveGState()
@@ -1009,14 +1366,14 @@ private final class GanttCanvasNSView: NSView {
                     ctx.strokePath()
                     ctx.restoreGState()
                 }
-                if day.isoWeekday == 1 {
+                if meta.isMonday {
                     monColor.setFill()
                     ctx.fill(CGRect(x: x, y: dirtyRect.minY, width: 1, height: dirtyRect.height))
                 } else if dw >= 18 {
                     dayColor.setFill()
                     ctx.fill(CGRect(x: x, y: dirtyRect.minY, width: 0.5, height: dirtyRect.height))
                 }
-                if day == today {
+                if meta.isToday {
                     todayColor.setFill()
                     ctx.fill(CGRect(x: x + dw * 0.5 - 1, y: dirtyRect.minY, width: 2, height: dirtyRect.height))
                 }
@@ -1053,25 +1410,36 @@ private final class GanttCanvasNSView: NSView {
             if let pill = lane.outsidePill {
                 let pr = pill.rect.offsetBy(dx: 0, dy: rowY)
                 if pr.intersects(dirtyRect) {
-                    NSColor.secondaryLabelColor.withAlphaComponent(0.11).setFill()
-                    NSBezierPath(roundedRect: pr, xRadius: pr.height / 2, yRadius: pr.height / 2).fill()
-                    let attrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
-                        .foregroundColor: NSColor.secondaryLabelColor
-                    ]
+                    ctx.setFillColor(NSColor.secondaryLabelColor.withAlphaComponent(0.11).cgColor)
+                    ctx.addPath(GanttFastText.roundedPath(pr, radius: pr.height * 0.5))
+                    ctx.fillPath()
                     let prefix = pill.isBefore ? "◀ " : "▶ "
-                    ((prefix + pill.text) as NSString).draw(at: NSPoint(x: pr.minX + 10, y: pr.minY + 5.5), withAttributes: attrs)
+                    GanttFastText.draw(
+                        prefix + pill.text,
+                        font: Self.outsidePillFont,
+                        fontTag: 30,
+                        color: .secondaryLabelColor,
+                        colorTag: 5,
+                        alignment: .left,
+                        in: CGRect(x: pr.minX + 10, y: pr.minY, width: max(0, pr.width - 20), height: pr.height),
+                        truncate: true,
+                        appearance: effectiveAppearance.name,
+                        in: ctx
+                    )
                 }
             }
 
-            // Draw non-selected bars first, then selected bar on top!
+            // Draw non-selected bars first, then selected/dragged bars on top!
             var selectedBars: [GanttBarDrawModel] = []
             for bar in lane.bars {
-                let r = bar.barRect.offsetBy(dx: 0, dy: rowY)
-                let er = bar.extRect?.offsetBy(dx: 0, dy: rowY)
-                let hitsDirty = r.insetBy(dx: -4, dy: -4).intersects(dirtyRect) || (er?.intersects(dirtyRect) ?? false)
-                guard hitsDirty else { continue }
-                if bar.isExactSelected {
+                let dragged = isAffectedByLocalDrag(bar.item)
+                if !dragged {
+                    let r = bar.barRect.offsetBy(dx: 0, dy: rowY)
+                    let er = bar.extRect?.offsetBy(dx: 0, dy: rowY)
+                    let hitsDirty = r.insetBy(dx: -4, dy: -4).intersects(dirtyRect) || (er?.intersects(dirtyRect) ?? false)
+                    guard hitsDirty else { continue }
+                }
+                if bar.isExactSelected || dragged {
                     selectedBars.append(bar)
                 } else {
                     drawBar(bar, rowY: rowY, in: ctx)
@@ -1084,34 +1452,97 @@ private final class GanttCanvasNSView: NSView {
     }
 
     private func drawBar(_ bar: GanttBarDrawModel, rowY: CGFloat, in ctx: CGContext) {
-        // 1. Extend tail
-        if let rawExt = bar.extRect {
-            let extRect = rawExt.offsetBy(dx: 0, dy: rowY)
-            let extPath = NSBezierPath(roundedRect: extRect, xRadius: 6, yRadius: 6)
-            bar.nsColor.withAlphaComponent(0.18).setFill()
-            extPath.fill()
-            ctx.saveGState()
-            bar.nsColor.withAlphaComponent(0.50).setStroke()
-            extPath.lineWidth = 1
-            let dash: [CGFloat] = [3, 2]
-            extPath.setLineDash(dash, count: 2, phase: 0)
-            extPath.stroke()
-            ctx.restoreGState()
-            if extRect.width >= 28 {
-                let para = NSMutableParagraphStyle()
-                para.alignment = .center
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                    .foregroundColor: bar.nsColor,
-                    .paragraphStyle: para
-                ]
-                ("+\(bar.extDays)d" as NSString).draw(in: CGRect(x: extRect.minX, y: extRect.midY - 8, width: extRect.width, height: 16), withAttributes: attrs)
+        let isDraggingThis = isAffectedByLocalDrag(bar.item)
+        let dw = payload?.dayWidth ?? 28
+        var rect = bar.barRect.offsetBy(dx: 0, dy: rowY)
+        var effectiveExtRect = bar.extRect?.offsetBy(dx: 0, dy: rowY)
+        var liveDateRange = bar.dateRangeLabel
+
+        if isDraggingThis {
+            let snappedDx = CGFloat(localDragDeltaDays) * dw
+            // Draw crisp snapped day-grid destination ghost so user sees exact landing slot while dragging smoothly!
+            var snappedRect = rect
+            switch dragMode {
+            case .move:
+                snappedRect.origin.x += snappedDx
+                rect.origin.x += localDragRawDx
+                if var er = effectiveExtRect {
+                    er.origin.x += localDragRawDx
+                    effectiveExtRect = er
+                }
+                let ns = bar.previewStart.addingDays(localDragDeltaDays)
+                let ne = bar.previewEnd.addingDays(localDragDeltaDays)
+                liveDateRange = "\(ns.displayMD)~\(ne.displayMD)"
+            case .resizeStart:
+                let clampedDelta = min(localDragDeltaDays, bar.previewDur - 1)
+                let maxShrinkPx = max(0, rect.width - max(12, dw - 2))
+                let clampedPx = min(localDragRawDx, maxShrinkPx)
+                snappedRect.origin.x += CGFloat(clampedDelta) * dw
+                snappedRect.size.width = max(dw - 2, snappedRect.size.width - CGFloat(clampedDelta) * dw)
+                rect.origin.x += clampedPx
+                rect.size.width = max(12, rect.size.width - clampedPx)
+                let ns = bar.previewStart.addingDays(clampedDelta)
+                liveDateRange = "\(ns.displayMD)~\(bar.previewEnd.displayMD)"
+            case .resizeEnd:
+                let newDur = max(1, bar.previewDur + localDragDeltaDays)
+                let deltaD = newDur - bar.previewDur
+                snappedRect.size.width = max(dw - 2, snappedRect.size.width + CGFloat(deltaD) * dw)
+                rect.size.width = max(12, rect.size.width + localDragRawDx)
+                if var er = effectiveExtRect {
+                    er.origin.x = rect.maxX + 2
+                    effectiveExtRect = er
+                }
+                let ne = bar.previewStart.addingDays(newDur - 1)
+                liveDateRange = "\(bar.previewStart.displayMD)~\(ne.displayMD)"
+            }
+            // Subtle landing slot outline at snapped day boundaries
+            if abs(localDragRawDx - snappedDx) > 1.5 || localDragDeltaDays != 0 {
+                ctx.saveGState()
+                let ghostPath = CGPath(roundedRect: snappedRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+                ctx.setFillColor(NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor)
+                ctx.addPath(ghostPath)
+                ctx.fillPath()
+                ctx.setStrokeColor(NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor)
+                ctx.setLineWidth(1.2)
+                ctx.setLineDash(phase: 0, lengths: [4, 3])
+                ctx.addPath(ghostPath)
+                ctx.strokePath()
+                ctx.restoreGState()
             }
         }
 
-        let rect = bar.barRect.offsetBy(dx: 0, dy: rowY)
+        // 1. Extend tail
+        let appName = effectiveAppearance.name
+        if let extRect = effectiveExtRect {
+            let extPath = GanttFastText.roundedPath(extRect, radius: 6)
+            ctx.setFillColor(bar.nsColor.withAlphaComponent(0.18).cgColor)
+            ctx.addPath(extPath)
+            ctx.fillPath()
+            ctx.saveGState()
+            ctx.setStrokeColor(bar.nsColor.withAlphaComponent(0.50).cgColor)
+            ctx.setLineWidth(1)
+            ctx.setLineDash(phase: 0, lengths: [3, 2])
+            ctx.addPath(extPath)
+            ctx.strokePath()
+            ctx.restoreGState()
+            if extRect.width >= 28 {
+                GanttFastText.draw(
+                    "+\(bar.extDays)d",
+                    font: Self.extFont,
+                    fontTag: 31,
+                    color: bar.nsColor,
+                    colorTag: GanttFastText.colorTag(bar.nsColor),
+                    alignment: .center,
+                    in: extRect,
+                    truncate: false,
+                    appearance: appName,
+                    in: ctx
+                )
+            }
+        }
+
         let cornerR: CGFloat = (bar.clippedLeft || bar.clippedRight || bar.item.isPermanent) ? 4 : 7
-        let barPath = NSBezierPath(roundedRect: rect, xRadius: cornerR, yRadius: cornerR)
+        let barCGPath = GanttFastText.roundedPath(rect, radius: cornerR)
 
         ctx.saveGState()
         if bar.isDimmed {
@@ -1121,30 +1552,32 @@ private final class GanttCanvasNSView: NSView {
         if bar.item.isPermanent {
             // Permanent / Always-On sleek translucent dashed ribbon (switches to vivid orange tint when modified!)
             let permColor: NSColor = bar.isModified ? NSColor.systemOrange : bar.nsColor
-            permColor.withAlphaComponent(bar.isExactSelected ? 0.26 : (bar.isModified ? 0.20 : 0.13)).setFill()
-            barPath.fill()
+            let permColorTag = GanttFastText.colorTag(permColor)
+            ctx.setFillColor(permColor.withAlphaComponent(bar.isExactSelected ? 0.26 : (bar.isModified ? 0.20 : 0.13)).cgColor)
+            ctx.addPath(barCGPath)
+            ctx.fillPath()
 
+            ctx.saveGState()
             if bar.isExactSelected {
-                NSColor.controlAccentColor.setStroke()
-                barPath.lineWidth = 2.2
-                barPath.stroke()
+                ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
+                ctx.setLineWidth(2.2)
             } else if bar.isModified {
-                NSColor.systemOrange.setStroke()
-                barPath.lineWidth = 2.0
-                let d: [CGFloat] = [6, 3]
-                barPath.setLineDash(d, count: 2, phase: 0)
-                barPath.stroke()
+                ctx.setStrokeColor(NSColor.systemOrange.cgColor)
+                ctx.setLineWidth(2.0)
+                ctx.setLineDash(phase: 0, lengths: [6, 3])
             } else {
-                bar.nsColor.withAlphaComponent(0.65).setStroke()
-                barPath.lineWidth = 1.4
-                let d: [CGFloat] = [6, 4]
-                barPath.setLineDash(d, count: 2, phase: 0)
-                barPath.stroke()
+                ctx.setStrokeColor(bar.nsColor.withAlphaComponent(0.65).cgColor)
+                ctx.setLineWidth(1.4)
+                ctx.setLineDash(phase: 0, lengths: [6, 4])
             }
+            ctx.addPath(barCGPath)
+            ctx.strokePath()
+            ctx.restoreGState()
 
             if !bar.clippedLeft {
-                permColor.setFill()
-                NSBezierPath(roundedRect: CGRect(x: rect.minX, y: rect.minY, width: 6, height: rect.height), xRadius: 3, yRadius: 3).fill()
+                ctx.setFillColor(permColor.cgColor)
+                ctx.addPath(GanttFastText.roundedPath(CGRect(x: rect.minX, y: rect.minY, width: 6, height: rect.height), radius: 3))
+                ctx.fillPath()
             }
 
             // Clipped repeating legible pills across long ribbons
@@ -1153,52 +1586,44 @@ private final class GanttCanvasNSView: NSView {
 
             let tileStep: CGFloat = 460
             let tileCount = max(1, Int(rect.width / tileStep))
-            let badgeFont = NSFont.systemFont(ofSize: 11.5, weight: .bold)
-            let nameFont = NSFont.systemFont(ofSize: 13.5, weight: .bold)
-            let sinceFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
-            let centerPara = NSMutableParagraphStyle()
-            centerPara.alignment = .center
+            let effectiveStart = isDraggingThis ? bar.previewStart.addingDays(localDragDeltaDays) : bar.previewStart
 
             for idx in 0..<tileCount {
                 var cx = rect.minX + CGFloat(idx) * tileStep + (idx == 0 ? (bar.clippedLeft ? 10 : 14) : 16)
                 if idx == 0 && bar.clippedLeft {
-                    ("◀" as NSString).draw(at: NSPoint(x: cx, y: rect.midY - 7.5), withAttributes: [.font: badgeFont, .foregroundColor: permColor])
+                    GanttFastText.draw("◀", font: Self.permBadgeFont, fontTag: 32, color: permColor, colorTag: permColorTag, alignment: .left, in: CGRect(x: cx, y: rect.minY, width: 14, height: rect.height), truncate: false, appearance: appName, in: ctx)
                     cx += 14
                 }
                 let badgeRect = CGRect(x: cx, y: rect.midY - 10, width: 54, height: 20)
-                permColor.setFill()
-                NSBezierPath(roundedRect: badgeRect, xRadius: 10, yRadius: 10).fill()
-                ("∞ 常驻" as NSString).draw(in: CGRect(x: badgeRect.minX, y: badgeRect.minY + 2, width: badgeRect.width, height: 16), withAttributes: [
-                    .font: badgeFont, .foregroundColor: NSColor.white, .paragraphStyle: centerPara
-                ])
+                ctx.setFillColor(permColor.cgColor)
+                ctx.addPath(GanttFastText.roundedPath(badgeRect, radius: 10))
+                ctx.fillPath()
+                GanttFastText.draw("∞ 常驻", font: Self.permBadgeFont, fontTag: 32, color: .white, colorTag: 7, alignment: .center, in: badgeRect, truncate: false, appearance: appName, in: ctx)
                 cx += 60
 
-                let nameAttrs: [NSAttributedString.Key: Any] = [.font: nameFont, .foregroundColor: NSColor.labelColor]
-                let nameStr = bar.item.name as NSString
-                nameStr.draw(at: NSPoint(x: cx, y: rect.midY - 8.5), withAttributes: nameAttrs)
-                cx += nameStr.size(withAttributes: nameAttrs).width + 8
+                let nw = GanttFastText.measureWidth(bar.item.name, font: Self.permNameFont, fontTag: 33, color: .labelColor, colorTag: 1, appearance: appName)
+                GanttFastText.draw(bar.item.name, font: Self.permNameFont, fontTag: 33, color: .labelColor, colorTag: 1, alignment: .left, in: CGRect(x: cx, y: rect.minY, width: nw + 2, height: rect.height), truncate: false, appearance: appName, in: ctx)
+                cx += nw + 8
 
                 if rect.width >= 240 {
-                    ("自 \(bar.previewStart.displayYMD) 起" as NSString).draw(at: NSPoint(x: cx, y: rect.midY - 8), withAttributes: [
-                        .font: sinceFont, .foregroundColor: NSColor.secondaryLabelColor
-                    ])
+                    let sinceText = "自 \(effectiveStart.displayYMD) 起"
+                    GanttFastText.draw(sinceText, font: Self.permSinceFont, fontTag: 34, color: .secondaryLabelColor, colorTag: 5, alignment: .left, in: CGRect(x: cx, y: rect.minY, width: 140, height: rect.height), truncate: false, appearance: appName, in: ctx)
                 }
             }
             if rect.width >= 190 {
-                let tailStr = "持续开启 → ∞" as NSString
-                let tailAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12.5, weight: .semibold), .foregroundColor: permColor]
-                let tw = tailStr.size(withAttributes: tailAttrs).width
-                tailStr.draw(at: NSPoint(x: rect.maxX - 10 - tw, y: rect.midY - 8), withAttributes: tailAttrs)
+                let tailStr = "持续开启 → ∞"
+                let tw = GanttFastText.measureWidth(tailStr, font: Self.permTailFont, fontTag: 35, color: permColor, colorTag: permColorTag, appearance: appName)
+                GanttFastText.draw(tailStr, font: Self.permTailFont, fontTag: 35, color: permColor, colorTag: permColorTag, alignment: .left, in: CGRect(x: rect.maxX - 10 - tw, y: rect.minY, width: tw + 2, height: rect.height), truncate: false, appearance: appName, in: ctx)
             }
             ctx.restoreGState()
         } else {
             // Unified finite bar (CardSeason, BattlePass, NewActivity, Seasonal, Recurring AND Weekly!)
             if bar.isExactSelected {
-                let outerRect = rect.insetBy(dx: -1.5, dy: -1.5)
-                let outerPath = NSBezierPath(roundedRect: outerRect, xRadius: cornerR + 1.5, yRadius: cornerR + 1.5)
-                NSColor.controlAccentColor.setStroke()
-                outerPath.lineWidth = 2.2
-                outerPath.stroke()
+                let outerPath = GanttFastText.roundedPath(rect.insetBy(dx: -1.5, dy: -1.5), radius: cornerR + 1.5)
+                ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
+                ctx.setLineWidth(2.2)
+                ctx.addPath(outerPath)
+                ctx.strokePath()
             }
 
             let alpha: CGFloat
@@ -1209,7 +1634,6 @@ private final class GanttCanvasNSView: NSView {
             else { alpha = 0.78 }
 
             // Modified (unsaved) bars switch to a clearly distinct vivid amber-orange color + subtle diagonal sheen
-            // so you can tell at a single glance which bars you touched before writing back to Excel!
             let modifiedFillColor = NSColor(calibratedRed: 0.96, green: 0.44, blue: 0.06, alpha: alpha)
             let baseFill: NSColor
             if bar.item.isDisabled {
@@ -1219,13 +1643,15 @@ private final class GanttCanvasNSView: NSView {
             } else {
                 baseFill = bar.nsColor.withAlphaComponent(alpha)
             }
-            baseFill.setFill()
-            barPath.fill()
+            ctx.setFillColor(baseFill.cgColor)
+            ctx.addPath(barCGPath)
+            ctx.fillPath()
 
-            // Crisp subtle diagonal stripes on modified bars so they stand out unmistakably even next to warm-colored activities!
+            // Crisp subtle diagonal stripes on modified bars
             if bar.isModified {
                 ctx.saveGState()
-                barPath.addClip()
+                ctx.addPath(barCGPath)
+                ctx.clip()
                 ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
                 ctx.setLineWidth(3)
                 let step: CGFloat = 12
@@ -1239,106 +1665,102 @@ private final class GanttCanvasNSView: NSView {
                 ctx.restoreGState()
             }
 
+            ctx.saveGState()
             if bar.isExactSelected {
-                NSColor.white.setStroke()
-                barPath.lineWidth = 2.2
-                barPath.stroke()
+                ctx.setStrokeColor(NSColor.white.cgColor)
+                ctx.setLineWidth(2.2)
             } else if bar.isSecondarySameItem {
-                NSColor.white.withAlphaComponent(0.80).setStroke()
-                barPath.lineWidth = 1.5
-                let d: [CGFloat] = [4, 3]
-                barPath.setLineDash(d, count: 2, phase: 0)
-                barPath.stroke()
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.80).cgColor)
+                ctx.setLineWidth(1.5)
+                ctx.setLineDash(phase: 0, lengths: [4, 3])
             } else if bar.isModified {
-                NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.25, alpha: 1).setStroke()
-                barPath.lineWidth = 2.0
-                barPath.stroke()
+                ctx.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.86, blue: 0.25, alpha: 1).cgColor)
+                ctx.setLineWidth(2.0)
             } else {
-                NSColor.black.withAlphaComponent(0.14).setStroke()
-                barPath.lineWidth = 1
-                barPath.stroke()
+                ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.14).cgColor)
+                ctx.setLineWidth(1)
             }
+            ctx.addPath(barCGPath)
+            ctx.strokePath()
+            ctx.restoreGState()
 
             // Resize grip capsules when selected
             if bar.isExactSelected && rect.width >= 28 {
-                NSColor.white.withAlphaComponent(0.92).setFill()
+                ctx.setFillColor(NSColor.white.withAlphaComponent(0.92).cgColor)
                 if bar.canResizeLeft {
-                    NSBezierPath(roundedRect: CGRect(x: rect.minX + 3.5, y: rect.midY - 7, width: 3, height: 14), xRadius: 1.5, yRadius: 1.5).fill()
+                    ctx.addPath(GanttFastText.roundedPath(CGRect(x: rect.minX + 3.5, y: rect.midY - 7, width: 3, height: 14), radius: 1.5))
+                    ctx.fillPath()
                 }
                 if bar.canResizeRight {
-                    NSBezierPath(roundedRect: CGRect(x: rect.maxX - 6.5, y: rect.midY - 7, width: 3, height: 14), xRadius: 1.5, yRadius: 1.5).fill()
+                    ctx.addPath(GanttFastText.roundedPath(CGRect(x: rect.maxX - 6.5, y: rect.midY - 7, width: 3, height: 14), radius: 1.5))
+                    ctx.fillPath()
                 }
             }
 
-            // Adaptive clipped label (EVEN 1-day bars ALWAYS render crisp 1–2 char white text!)
+            // Adaptive clipped label via CoreText CTLine cache
             ctx.saveGState()
             ctx.clip(to: rect.insetBy(dx: 1.5, dy: 0))
             if rect.width < 44 {
-                let fontSize: CGFloat = rect.width >= 24 ? 12.5 : 11.5
-                let para = NSMutableParagraphStyle()
-                para.alignment = .center
-                para.lineBreakMode = .byClipping
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: fontSize, weight: .bold),
-                    .foregroundColor: NSColor.white,
-                    .paragraphStyle: para
-                ]
-                (bar.compactLabel as NSString).draw(in: CGRect(x: rect.minX + 1, y: rect.midY - (fontSize * 0.65), width: rect.width - 2, height: fontSize + 4), withAttributes: attrs)
+                let useLargeCompact = rect.width >= 24
+                GanttFastText.draw(
+                    bar.compactLabel,
+                    font: useLargeCompact ? Self.compactLargeFont : Self.compactSmallFont,
+                    fontTag: useLargeCompact ? 36 : 37,
+                    color: .white,
+                    colorTag: 7,
+                    alignment: .center,
+                    in: CGRect(x: rect.minX + 1, y: rect.minY, width: rect.width - 2, height: rect.height),
+                    truncate: false,
+                    appearance: appName,
+                    in: ctx
+                )
             } else {
                 let hPad: CGFloat = rect.width < 88 ? 5 : 9
-                let fontSize: CGFloat = rect.width < 88 ? 13 : 14
                 var cx = rect.minX + hPad
                 let rightReserve: CGFloat = bar.clippedRight ? 18 : 6
+                let white90 = NSColor.white.withAlphaComponent(0.9)
 
                 if bar.clippedLeft {
-                    ("◀" as NSString).draw(at: NSPoint(x: cx, y: rect.midY - 7.5), withAttributes: [
-                        .font: NSFont.systemFont(ofSize: 11, weight: .bold),
-                        .foregroundColor: NSColor.white.withAlphaComponent(0.9)
-                    ])
+                    GanttFastText.draw("◀", font: Self.arrowGlyphFont, fontTag: 42, color: white90, colorTag: 8, alignment: .left, in: CGRect(x: cx, y: rect.minY, width: 14, height: rect.height), truncate: false, appearance: appName, in: ctx)
                     cx += 14
                 }
 
-                let truncPara = NSMutableParagraphStyle()
-                truncPara.lineBreakMode = .byTruncatingTail
-                let titleAttrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
-                    .foregroundColor: NSColor.white,
-                    .paragraphStyle: truncPara
-                ]
-                let titleStr = bar.fullLabel as NSString
+                let useMedTitle = rect.width < 88
+                let titleFont = useMedTitle ? Self.barTitleMedFont : Self.barTitleLargeFont
+                let titleTag: UInt16 = useMedTitle ? 38 : 39
                 let maxTitleW = max(12, rect.maxX - rightReserve - cx)
-                let naturalTitleW = titleStr.size(withAttributes: titleAttrs).width
+                let naturalTitleW = GanttFastText.measureWidth(bar.fullLabel, font: titleFont, fontTag: titleTag, color: .white, colorTag: 7, appearance: appName)
                 let drawTitleW = min(maxTitleW, naturalTitleW + 2)
-                titleStr.draw(in: CGRect(x: cx, y: rect.midY - (fontSize * 0.62), width: drawTitleW, height: fontSize + 5), withAttributes: titleAttrs)
+                GanttFastText.draw(
+                    bar.fullLabel,
+                    font: titleFont,
+                    fontTag: titleTag,
+                    color: .white,
+                    colorTag: 7,
+                    alignment: .left,
+                    in: CGRect(x: cx, y: rect.minY, width: drawTitleW, height: rect.height),
+                    truncate: true,
+                    appearance: appName,
+                    in: ctx
+                )
                 cx += drawTitleW + 6
 
-                if rect.width >= 175 {
-                    let dateAttrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium),
-                        .foregroundColor: NSColor.white.withAlphaComponent(0.92)
-                    ]
-                    let dateStr = bar.dateRangeLabel as NSString
-                    let dw = dateStr.size(withAttributes: dateAttrs).width
+                if rect.width >= 165 || isDraggingThis {
+                    let white94 = NSColor.white.withAlphaComponent(0.94)
+                    let dw = GanttFastText.measureWidth(liveDateRange, font: Self.barDateFont, fontTag: 40, color: white94, colorTag: 9, appearance: appName)
                     if cx + dw <= rect.maxX - rightReserve - 4 {
-                        dateStr.draw(at: NSPoint(x: cx, y: rect.midY - 8), withAttributes: dateAttrs)
+                        GanttFastText.draw(liveDateRange, font: Self.barDateFont, fontTag: 40, color: white94, colorTag: 9, alignment: .left, in: CGRect(x: cx, y: rect.minY, width: dw + 2, height: rect.height), truncate: false, appearance: appName, in: ctx)
                     }
                 }
 
                 if rect.width >= 620 {
-                    let echoAttrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                        .foregroundColor: NSColor.white.withAlphaComponent(0.85)
-                    ]
-                    let echoStr = bar.fullLabel as NSString
-                    let ew = echoStr.size(withAttributes: echoAttrs).width
-                    echoStr.draw(at: NSPoint(x: rect.maxX - rightReserve - ew - 4, y: rect.midY - 8), withAttributes: echoAttrs)
+                    let white85 = NSColor.white.withAlphaComponent(0.85)
+                    let ew = GanttFastText.measureWidth(bar.fullLabel, font: Self.barEchoFont, fontTag: 41, color: white85, colorTag: 10, appearance: appName)
+                    GanttFastText.draw(bar.fullLabel, font: Self.barEchoFont, fontTag: 41, color: white85, colorTag: 10, alignment: .left, in: CGRect(x: rect.maxX - rightReserve - ew - 4, y: rect.minY, width: ew + 2, height: rect.height), truncate: false, appearance: appName, in: ctx)
                 }
 
                 if bar.clippedRight {
-                    ("▶" as NSString).draw(at: NSPoint(x: rect.maxX - 16, y: rect.midY - 7.5), withAttributes: [
-                        .font: NSFont.systemFont(ofSize: 11, weight: .bold),
-                        .foregroundColor: NSColor.white.withAlphaComponent(0.9)
-                    ])
+                    GanttFastText.draw("▶", font: Self.arrowGlyphFont, fontTag: 42, color: white90, colorTag: 8, alignment: .left, in: CGRect(x: rect.maxX - 16, y: rect.minY, width: 14, height: rect.height), truncate: false, appearance: appName, in: ctx)
                 }
             }
             ctx.restoreGState()
