@@ -2194,8 +2194,52 @@ private struct ScheduleInspectorPanel: View {
                         }
                     }
                     if item.tableKind == .oldActivity || item.tableKind == .newActivity {
-                        labeledField("类型") {
-                            TextField("ActivityType", text: binding(item, \.activityType)).textFieldStyle(.roundedBorder)
+                        labeledField("活动类型") {
+                            let catalog = model.document?.activityTypeCatalog(for: model.items, preferredKind: item.tableKind) ?? (currentTable: [], otherDefined: [])
+                            let allOpts = catalog.currentTable + catalog.otherDefined
+                            let hasKnown = allOpts.contains(where: { $0.code == item.activityType })
+                            VStack(alignment: .leading, spacing: 4) {
+                                Picker("", selection: Binding<String>(
+                                    get: { item.activityType },
+                                    set: { newCode in
+                                        var updated = item
+                                        let oldCode = updated.activityType
+                                        updated.activityType = newCode
+                                        if let opt = allOpts.first(where: { $0.code == newCode }) {
+                                            if updated.windowGroupName.isEmpty || updated.windowGroupName == "Activity\(oldCode)" {
+                                                updated.windowGroupName = opt.defaultWindowGroupName
+                                            }
+                                        }
+                                        model.updateItem(updated)
+                                    }
+                                )) {
+                                    if !hasKnown && !item.activityType.isEmpty {
+                                        Text("\(item.activityType)（自定义）").tag(item.activityType)
+                                        Divider()
+                                    }
+                                    if !catalog.currentTable.isEmpty {
+                                        Section("本表已有活动") {
+                                            ForEach(catalog.currentTable) { opt in
+                                                Text(opt.pickerLabel).tag(opt.code)
+                                            }
+                                        }
+                                    }
+                                    if !catalog.otherDefined.isEmpty {
+                                        Section("其他已定义类型") {
+                                            ForEach(catalog.otherDefined) { opt in
+                                                Text(opt.pickerLabel).tag(opt.code)
+                                            }
+                                        }
+                                    }
+                                }
+                                .labelsHidden()
+                                if !item.activityType.isEmpty {
+                                    Text("枚举：\(item.activityType)\(item.windowGroupName.isEmpty ? "" : " · \(item.windowGroupName)")")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
                         }
                         labeledField("解锁关") {
                             TextField("StartLevel", value: binding(item, \.startLevel), format: .number).textFieldStyle(.roundedBorder)
@@ -2519,11 +2563,16 @@ private struct AddScheduleItemSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var model: ActivityScheduleViewModel
 
+    private static let customTypeTag = "__CUSTOM_ACTIVITY_TYPE__"
+
     @State private var kind: ActivityScheduleTableKind = .oldActivity
+    @State private var pendingKindSwitchCode: String?
+    @State private var selectedActivityTypeTag: String = ""
+    @State private var customActivityType: String = ""
+    @State private var windowGroupName: String = ""
     @State private var templateItemID: UUID?
     @State private var configID: String = ""
     @State private var name: String = ""
-    @State private var activityType: String = ""
     @State private var startDate: Date = Date()
     @State private var durationDays: Int = 7
     @State private var isPermanent: Bool = false
@@ -2535,15 +2584,62 @@ private struct AddScheduleItemSheet: View {
         ActivityScheduleTableKind.allCases.filter { model.document?.tables[$0] != nil }
     }
 
-    private var templates: [ScheduleItem] {
+    private var isActivityKind: Bool {
+        kind == .oldActivity || kind == .newActivity
+    }
+
+    private var allTemplatesInKind: [ScheduleItem] {
         model.items.filter { $0.tableKind == kind && !$0.isDeleted }
+    }
+
+    private var typeCatalog: (currentTable: [ActivityTypeOption], otherDefined: [ActivityTypeOption]) {
+        model.document?.activityTypeCatalog(for: model.items, preferredKind: kind) ?? ([], [])
+    }
+
+    private var allTypeOptions: [ActivityTypeOption] {
+        typeCatalog.currentTable + typeCatalog.otherDefined
+    }
+
+    private var effectiveActivityType: String {
+        if selectedActivityTypeTag == Self.customTypeTag {
+            return customActivityType.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return selectedActivityTypeTag.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var selectedTypeOption: ActivityTypeOption? {
+        allTypeOptions.first(where: { $0.code == effectiveActivityType })
+    }
+
+    /// For activity tables, filters templates to historical rows matching the bound ActivityType!
+    private var matchingTemplates: [ScheduleItem] {
+        guard isActivityKind else { return allTemplatesInKind }
+        let code = effectiveActivityType
+        guard !code.isEmpty else { return [] }
+        return allTemplatesInKind
+            .filter { $0.activityType.caseInsensitiveCompare(code) == .orderedSame }
+            .reversed()
+    }
+
+    /// If user chose an ActivityType that lives in the sibling activity table, offer a one-click jump.
+    private var siblingTableSuggestion: ActivityScheduleTableKind? {
+        guard isActivityKind, matchingTemplates.isEmpty, let opt = selectedTypeOption else { return nil }
+        let other: ActivityScheduleTableKind = (kind == .oldActivity) ? .newActivity : .oldActivity
+        guard availableKinds.contains(other), opt.sourceTableKinds.contains(other) else { return nil }
+        return other
+    }
+
+    private var canSubmit: Bool {
+        guard !configID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if isActivityKind && effectiveActivityType.isEmpty { return false }
+        return true
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             GlassSheetHeader(
                 title: "新增活动 / 赛季排期",
-                subtitle: "添加到甘特图时间轴，确认后点右上角「写回配置表」落盘",
+                subtitle: "选择活动类型自动绑定 ActivityType 与复刻模板，确认后点「写回配置表」落盘",
                 symbol: "calendar.badge.plus"
             )
 
@@ -2555,23 +2651,90 @@ private struct AddScheduleItemSheet: View {
                 }
                 .onChange(of: kind) { _, _ in applyDefaultsForKind() }
 
-                if !templates.isEmpty {
+                if isActivityKind {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("活动类型", selection: $selectedActivityTypeTag) {
+                            if !typeCatalog.currentTable.isEmpty {
+                                Section("本表已有活动（复刻 / 再开一期）") {
+                                    ForEach(typeCatalog.currentTable) { opt in
+                                        Text(opt.pickerLabel).tag(opt.code)
+                                    }
+                                }
+                            }
+                            if !typeCatalog.otherDefined.isEmpty {
+                                Section("其他已定义类型（__enums__.xlsx）") {
+                                    ForEach(typeCatalog.otherDefined) { opt in
+                                        Text(opt.pickerLabel).tag(opt.code)
+                                    }
+                                }
+                            }
+                            Divider()
+                            Text("自定义新 ActivityType…").tag(Self.customTypeTag)
+                        }
+                        .onChange(of: selectedActivityTypeTag) { _, newTag in
+                            applyBindingsForSelectedActivityType(newTag)
+                        }
+
+                        if selectedActivityTypeTag == Self.customTypeTag {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("自定义 ActivityType").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                                    TextField("例如：SpringHunt", text: $customActivityType)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onChange(of: customActivityType) { oldVal, newVal in
+                                            let trimmedOld = oldVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            let trimmedNew = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            if windowGroupName.isEmpty || windowGroupName == "Activity\(trimmedOld)" {
+                                                windowGroupName = trimmedNew.isEmpty ? "" : "Activity\(trimmedNew)"
+                                            }
+                                        }
+                                }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("WindowGroupName").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                                    TextField("Activity...", text: $windowGroupName)
+                                        .textFieldStyle(.roundedBorder)
+                                }
+                            }
+                        } else if !effectiveActivityType.isEmpty {
+                            HStack(spacing: 8) {
+                                GlassStatusPill(text: "ActivityType: \(effectiveActivityType)", color: .accentColor)
+                                if !windowGroupName.isEmpty {
+                                    GlassStatusPill(text: "窗口组: \(windowGroupName)", color: .secondary)
+                                }
+                                Spacer()
+                                if let sibling = siblingTableSuggestion {
+                                    Button("切至 \(sibling.displayName)") {
+                                        pendingKindSwitchCode = effectiveActivityType
+                                        kind = sibling
+                                    }
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+
+                    if !matchingTemplates.isEmpty {
+                        Picker("复用历史配置行（保留 Luban 字段）", selection: $templateItemID) {
+                            ForEach(matchingTemplates) { tpl in
+                                Text("#\(tpl.configID) · \(tpl.name)").tag(Optional(tpl.id))
+                            }
+                            Divider()
+                            Text("不复制模板行（空白新建）").tag(UUID?.none)
+                        }
+                        .onChange(of: templateItemID) { _, tplID in
+                            applyTemplateRow(tplID)
+                        }
+                    }
+                } else if !allTemplatesInKind.isEmpty {
                     Picker("基于模板复制（保留Luban字段）", selection: $templateItemID) {
                         Text("空白新建").tag(UUID?.none)
-                        ForEach(templates) { tpl in
+                        ForEach(allTemplatesInKind) { tpl in
                             Text("#\(tpl.configID) · \(tpl.name)").tag(Optional(tpl.id))
                         }
                     }
                     .onChange(of: templateItemID) { _, tplID in
-                        if let tplID, let tpl = templates.first(where: { $0.id == tplID }) {
-                            if kind != .battlePass { name = "\(tpl.name)（新）" }
-                            activityType = tpl.activityType
-                            durationDays = tpl.effectiveDurationDays
-                            extendDays = tpl.extendDays
-                            isPermanent = tpl.isPermanent
-                            isCyclic = !tpl.isOneShot && !tpl.isPermanent
-                            if !tpl.isOneShot { cdDays = tpl.cdDays }
-                        }
+                        applyTemplateRow(tplID)
                     }
                 }
 
@@ -2585,13 +2748,6 @@ private struct AddScheduleItemSheet: View {
                         TextField("例如：情人节甜蜜寻宝", text: $name)
                             .textFieldStyle(.roundedBorder)
                             .disabled(kind == .battlePass)
-                    }
-                }
-
-                if kind == .oldActivity || kind == .newActivity {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("ActivityType").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary)
-                        TextField("例如：Match / Dig / BakeRoom / Sudoku", text: $activityType).textFieldStyle(.roundedBorder)
                     }
                 }
             }
@@ -2618,7 +2774,7 @@ private struct AddScheduleItemSheet: View {
                     }
                 }
 
-                if kind == .oldActivity || kind == .newActivity {
+                if isActivityKind {
                     HStack(spacing: 16) {
                         Toggle("常驻持续 (∞)", isOn: $isPermanent)
                             .onChange(of: isPermanent) { _, perm in
@@ -2646,59 +2802,121 @@ private struct AddScheduleItemSheet: View {
                 }
                 .dectGlassButton(prominent: true)
                 .keyboardShortcut(.defaultAction)
-                .disabled(configID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSubmit)
             }
         }
         .padding(22)
-        .frame(width: 560)
+        .frame(width: 580)
         .onAppear {
-            kind = availableKinds.contains(model.addPresetKind) ? model.addPresetKind : (availableKinds.first ?? .oldActivity)
+            if let selID = model.selectedItemID,
+               let selItem = model.items.first(where: { $0.id == selID && !$0.isDeleted }),
+               availableKinds.contains(selItem.tableKind) {
+                kind = selItem.tableKind
+                if selItem.tableKind == .oldActivity || selItem.tableKind == .newActivity {
+                    pendingKindSwitchCode = selItem.activityType
+                }
+            } else {
+                kind = availableKinds.contains(model.addPresetKind) ? model.addPresetKind : (availableKinds.first ?? .oldActivity)
+            }
             startDate = model.addPresetStartDay.localDate
             applyDefaultsForKind()
         }
     }
 
+    private func applyTemplateRow(_ tplID: UUID?) {
+        guard let tplID, let tpl = allTemplatesInKind.first(where: { $0.id == tplID }) else {
+            if let opt = selectedTypeOption {
+                windowGroupName = opt.defaultWindowGroupName
+            }
+            return
+        }
+        if kind != .battlePass {
+            let base = tpl.name.replacingOccurrences(of: "（新）", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            name = "\(base)（新）"
+        }
+        if !tpl.windowGroupName.isEmpty {
+            windowGroupName = tpl.windowGroupName
+        } else if let opt = selectedTypeOption {
+            windowGroupName = opt.defaultWindowGroupName
+        }
+        durationDays = tpl.effectiveDurationDays
+        extendDays = tpl.extendDays
+        isPermanent = tpl.isPermanent
+        isCyclic = !tpl.isOneShot && !tpl.isPermanent
+        if !tpl.isOneShot { cdDays = tpl.cdDays }
+    }
+
+    private func applyBindingsForSelectedActivityType(_ tag: String) {
+        guard isActivityKind else { return }
+        if tag == Self.customTypeTag {
+            templateItemID = nil
+            customActivityType = ""
+            windowGroupName = ""
+            name = "新活动 \(configID)"
+            durationDays = 7
+            isPermanent = false
+            isCyclic = false
+            extendDays = 2
+            return
+        }
+
+        let matched = allTemplatesInKind
+            .filter { $0.activityType.caseInsensitiveCompare(tag) == .orderedSame }
+            .reversed()
+        if let latest = matched.first {
+            templateItemID = latest.id
+            applyTemplateRow(latest.id)
+        } else {
+            templateItemID = nil
+            let opt = allTypeOptions.first(where: { $0.code == tag })
+            let label = opt?.displayName ?? tag
+            name = label == tag ? "\(tag)（新）" : "\(label)（新）"
+            windowGroupName = opt?.defaultWindowGroupName ?? "Activity\(tag)"
+            durationDays = 7
+            isPermanent = false
+            isCyclic = false
+            cdDays = (kind == .oldActivity) ? 21 : 0
+            extendDays = 2
+        }
+    }
+
     private func applyDefaultsForKind() {
         configID = model.nextSuggestedID(for: kind)
-        templateItemID = templates.last?.id
         isPermanent = false
         switch kind {
         case .battlePass:
+            templateItemID = allTemplatesInKind.last?.id
             durationDays = 28
             isCyclic = false
             extendDays = 0
             name = "BattlePass #\(configID)"
-            if let lastEnd = templates.compactMap(\.primaryEndDay).max() {
+            if let lastEnd = allTemplatesInKind.compactMap(\.primaryEndDay).max() {
                 startDate = lastEnd.addingDays(1).localDate
             }
         case .cardSeason:
+            templateItemID = allTemplatesInKind.last?.id
             durationDays = 56
             isCyclic = false
             extendDays = 0
             name = "赛季\(configID)"
-            if let lastEnd = templates.compactMap(\.primaryEndDay).max() {
+            if let lastEnd = allTemplatesInKind.compactMap(\.primaryEndDay).max() {
                 startDate = lastEnd.addingDays(1).localDate
             }
-        case .newActivity:
-            durationDays = 7
-            isCyclic = false
-            cdDays = 0
-            extendDays = 2
-            name = templates.last.map { "\($0.name)（新）" } ?? "新活动 \(configID)"
-            activityType = templates.last?.activityType ?? "Sudoku"
-        case .oldActivity:
-            durationDays = 7
-            isCyclic = false
-            cdDays = 21
-            extendDays = 2
-            name = templates.last.map { "\($0.name)（新）" } ?? "新活动 \(configID)"
-            activityType = templates.last?.activityType ?? "Match"
+        case .newActivity, .oldActivity:
+            let preferredCode = pendingKindSwitchCode
+                ?? allTemplatesInKind.last?.activityType
+                ?? typeCatalog.currentTable.last?.code
+                ?? typeCatalog.otherDefined.first?.code
+                ?? Self.customTypeTag
+            pendingKindSwitchCode = nil
+            selectedActivityTypeTag = preferredCode
+            applyBindingsForSelectedActivityType(preferredCode)
         }
     }
 
     private func createAndDismiss() {
         let start = ScheduleDay(date: startDate)
-        let tpl = templateItemID.flatMap { id in templates.first(where: { $0.id == id }) }
+        let tpl = templateItemID.flatMap { id in allTemplatesInKind.first(where: { $0.id == id }) }
         var clonedCells: [Int: String] = [:]
         if let tpl, let srcRow = tpl.sourceRowIndex, let table = model.document?.tables[kind] {
             clonedCells = ActivityScheduleIO.captureRowCells(from: table, rowIndex: srcRow)
@@ -2706,6 +2924,16 @@ private struct AddScheduleItemSheet: View {
 
         let trimmedID = configID.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = kind == .battlePass ? "BattlePass #\(trimmedID)" : (name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "活动 \(trimmedID)" : name)
+        let finalType: String = isActivityKind
+            ? (effectiveActivityType.isEmpty ? (tpl?.activityType ?? kind.shortBadge) : effectiveActivityType)
+            : kind.shortBadge
+        let finalWindowGroup: String = {
+            guard isActivityKind else { return "" }
+            let trimmed = windowGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            if let tplWin = tpl?.windowGroupName, !tplWin.isEmpty { return tplWin }
+            return finalType.isEmpty ? "" : "Activity\(finalType)"
+        }()
         let endDay: ScheduleDay? = (kind == .battlePass || kind == .cardSeason || (kind == .newActivity && !isCyclic && !isPermanent))
             ? start.addingDays(max(1, durationDays) - 1) : nil
         let finalDuration = isPermanent ? (kind == .oldActivity ? 4167 : 9999) : max(1, durationDays)
@@ -2726,13 +2954,13 @@ private struct AddScheduleItemSheet: View {
             sourceRowIndex: nil,
             configID: trimmedID,
             name: finalName,
-            activityType: activityType.isEmpty ? (tpl?.activityType ?? kind.shortBadge) : activityType,
-            windowGroupName: tpl?.windowGroupName ?? "",
+            activityType: finalType,
+            windowGroupName: finalWindowGroup,
             startDay: start,
             endDay: endDay,
             durationDays: finalDuration,
             cdDays: (kind == .oldActivity && (!isCyclic || isPermanent)) ? 99999 : (isCyclic ? max(0, cdDays) : 0),
-            extendDays: (!isPermanent && (kind == .oldActivity || kind == .newActivity)) ? max(0, extendDays) : 0,
+            extendDays: (!isPermanent && isActivityKind) ? max(0, extendDays) : 0,
             startWeekdays: [],
             groupID: tpl?.groupID ?? 0,
             groupOrder: tpl?.groupOrder ?? 0,

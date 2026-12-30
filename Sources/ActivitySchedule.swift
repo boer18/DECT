@@ -624,11 +624,115 @@ struct LoadedScheduleTable: Sendable {
     }
 }
 
+struct ActivityTypeEnumDef: Identifiable, Hashable, Sendable {
+    let code: String
+    let alias: String
+    var id: String { code }
+}
+
+struct ActivityTypeOption: Identifiable, Hashable, Sendable {
+    let code: String
+    let displayName: String
+    let sourceTableKinds: Set<ActivityScheduleTableKind>
+    let defaultWindowGroupName: String
+
+    var id: String { code }
+
+    var pickerLabel: String {
+        let clean = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty || clean.caseInsensitiveCompare(code) == .orderedSame {
+            return code
+        }
+        return "\(clean)（\(code)）"
+    }
+}
+
 struct LoadedScheduleDocument: Sendable {
     let layout: ActivityScheduleLayout
     let variant: ActivityScheduleVariant
     let tables: [ActivityScheduleTableKind: LoadedScheduleTable]
     let items: [ScheduleItem]
+    let activityTypeEnums: [ActivityTypeEnumDef]
+
+    /// Builds a deduplicated, human-readable ActivityType catalog bound to existing activities + `__enums__.xlsx`.
+    /// `currentTable` lists types already used in `preferredKind` (best for reruns/new issues);
+    /// `otherDefined` lists remaining types from `__enums__.xlsx` or the sibling activity table.
+    func activityTypeCatalog(
+        for liveItems: [ScheduleItem],
+        preferredKind: ActivityScheduleTableKind
+    ) -> (currentTable: [ActivityTypeOption], otherDefined: [ActivityTypeOption]) {
+        let activeItems = liveItems.filter { !$0.isDeleted && ($0.tableKind == .oldActivity || $0.tableKind == .newActivity) }
+        var enumAliasByCode: [String: String] = [:]
+        for def in activityTypeEnums where !def.code.isEmpty {
+            if enumAliasByCode[def.code] == nil && !def.alias.isEmpty {
+                enumAliasByCode[def.code] = def.alias
+            }
+        }
+
+        var kindsByCode: [String: Set<ActivityScheduleTableKind>] = [:]
+        var nameByCode: [String: String] = [:]
+        var winByCode: [String: String] = [:]
+        var orderedCurrentCodes: [String] = []
+        var orderedOtherCodes: [String] = []
+        var seen = Set<String>()
+
+        func cleanSeriesName(_ raw: String) -> String {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let range = s.range(of: "（新）") { s.removeSubrange(range) }
+            // Strip trailing single digits like "方块活动3" -> "方块活动" when multiple issues share one type
+            let stripped = s.replacingOccurrences(of: #"\s*\d+$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return stripped.isEmpty ? s : stripped
+        }
+
+        // 1. Collect all ActivityTypes present in active table items (newest row wins for preferred windowGroupName)
+        for item in activeItems {
+            let code = item.activityType.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty else { continue }
+            kindsByCode[code, default: []].insert(item.tableKind)
+            if !item.windowGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                winByCode[code] = item.windowGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if nameByCode[code] == nil || item.tableKind == preferredKind {
+                let candidate = cleanSeriesName(item.name)
+                if !candidate.isEmpty && candidate.caseInsensitiveCompare(code) != .orderedSame {
+                    nameByCode[code] = candidate
+                }
+            }
+        }
+
+        // Order current-table types in natural table order (with newest/higher-ID seasonal items kept clear)
+        for item in activeItems where item.tableKind == preferredKind {
+            let code = item.activityType.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty, seen.insert(code).inserted else { continue }
+            orderedCurrentCodes.append(code)
+        }
+
+        // Remaining types from the sibling activity table first, then `__enums__.xlsx`
+        for item in activeItems where item.tableKind != preferredKind {
+            let code = item.activityType.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty, seen.insert(code).inserted else { continue }
+            orderedOtherCodes.append(code)
+        }
+        for def in activityTypeEnums {
+            let code = def.code.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty, seen.insert(code).inserted else { continue }
+            orderedOtherCodes.append(code)
+        }
+
+        func makeOption(_ code: String) -> ActivityTypeOption {
+            let display = nameByCode[code] ?? enumAliasByCode[code] ?? code
+            let win = winByCode[code] ?? "Activity\(code)"
+            return ActivityTypeOption(
+                code: code,
+                displayName: display,
+                sourceTableKinds: kindsByCode[code] ?? [],
+                defaultWindowGroupName: win
+            )
+        }
+
+        return (orderedCurrentCodes.map(makeOption), orderedOtherCodes.map(makeOption))
+    }
 }
 
 // MARK: - Projected Timeline Occurrences & Swimlanes
@@ -688,12 +792,68 @@ enum ActivityScheduleIO {
             allItems.append(contentsOf: parseItems(from: table))
         }
 
+        let activityTypeEnums = parseActivityTypeEnums(in: layout.dataRootURL)
+
         return LoadedScheduleDocument(
             layout: layout,
             variant: variant,
             tables: loadedTables,
-            items: allItems
+            items: allItems,
+            activityTypeEnums: activityTypeEnums
         )
+    }
+
+    private static func parseActivityTypeEnums(in dataRootURL: URL) -> [ActivityTypeEnumDef] {
+        let enumsURL = dataRootURL.appendingPathComponent("__enums__.xlsx")
+        guard FileManager.default.fileExists(atPath: enumsURL.path),
+              let snapshot = try? GridWorkbookIO.read(enumsURL) else {
+            return []
+        }
+
+        var fullNameCol = 1
+        var itemNameCol = 7
+        var aliasCol = 8
+        var dataStartRow = 3
+
+        for r in 0..<min(5, snapshot.rowCount) {
+            let tag = snapshot.cells[GridAddress(row: r, column: 0)]?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if tag == "##var" {
+                for c in 1..<snapshot.columnCount {
+                    let v = snapshot.cells[GridAddress(row: r, column: c)]?.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                    if v == "full_name" { fullNameCol = c }
+                    else if v == "*items" || v == "name" { itemNameCol = c }
+                    else if v == "alias" { aliasCol = c }
+                }
+                dataStartRow = max(dataStartRow, r + 1)
+            } else if tag.hasPrefix("#") {
+                dataStartRow = max(dataStartRow, r + 1)
+            }
+        }
+
+        var result: [ActivityTypeEnumDef] = []
+        var seen = Set<String>()
+        var inActivityType = false
+
+        for r in dataStartRow..<snapshot.rowCount {
+            let marker = snapshot.cells[GridAddress(row: r, column: 0)]?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if marker.hasPrefix("#") { continue }
+            let fullName = snapshot.cells[GridAddress(row: r, column: fullNameCol)]?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !fullName.isEmpty {
+                if fullName.caseInsensitiveCompare("ActivityType") == .orderedSame || fullName.hasSuffix(".ActivityType") {
+                    inActivityType = true
+                } else if inActivityType {
+                    break
+                }
+            }
+            guard inActivityType else { continue }
+            let code = snapshot.cells[GridAddress(row: r, column: itemNameCol)]?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !code.isEmpty else { continue }
+            let alias = snapshot.cells[GridAddress(row: r, column: aliasCol)]?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if seen.insert(code).inserted {
+                result.append(ActivityTypeEnumDef(code: code, alias: alias))
+            }
+        }
+        return result
     }
 
     private static func parseTableMetadata(file: ActivityScheduleTableFile, snapshot: GridSnapshot) -> LoadedScheduleTable {

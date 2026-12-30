@@ -54,9 +54,27 @@ enum ActivityScheduleSmokeTests {
             }
         }
 
+        let srcEnums = srcData.appendingPathComponent("__enums__.xlsx")
+        if manager.fileExists(atPath: srcEnums.path) {
+            try manager.copyItem(at: srcEnums, to: tempData.appendingPathComponent("__enums__.xlsx"))
+        }
+
         let tempLayout = try unwrap(ActivityScheduleResolver.resolve(projectRootURL: tempRoot, dataRootURL: tempData), "临时副本识别失败")
         let loaded = try ActivityScheduleIO.load(layout: tempLayout, variant: .main)
         try WorkspaceSmokeTests.require(!loaded.items.isEmpty, "读取到的排期条目为空")
+        if manager.fileExists(atPath: srcEnums.path) {
+            try WorkspaceSmokeTests.require(
+                loaded.activityTypeEnums.contains(where: { $0.code == "Match" && $0.alias.contains("记忆配对") }) &&
+                loaded.activityTypeEnums.contains(where: { $0.code == "Sudoku" && $0.alias.contains("数独") }),
+                "未从 __enums__.xlsx 正确解析 ActivityType 枚举绑定"
+            )
+            let oldCat = loaded.activityTypeCatalog(for: loaded.items, preferredKind: .oldActivity)
+            try WorkspaceSmokeTests.require(
+                oldCat.currentTable.contains(where: { $0.code == "Match" && $0.defaultWindowGroupName == "ActivityMatch" }) &&
+                oldCat.otherDefined.contains(where: { $0.code == "Sudoku" && $0.defaultWindowGroupName == "ActivitySudoku" }),
+                "活动类型目录未能正确绑定本表 ActivityType 与窗口组"
+            )
+        }
 
         let origByID = Dictionary(uniqueKeysWithValues: loaded.items.map { ($0.id, $0) })
         let refToday = ScheduleDay(year: 2026, month: 12, day: 28)!
