@@ -26,10 +26,19 @@ struct OneClickTableExportApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
+        let openWorkspace = openWindow
+        let _ = ExternalOpenRouter.shared.registerOpenWorkspace {
+            openWorkspace(id: "workspace")
+        }
         Window("表格工具", id: "workspace") {
             ContentView()
                 .environmentObject(menuRouter)
+                .onOpenURL { url in
+                    ExternalOpenRouter.shared.enqueue(urls: [url])
+                    ExternalOpenRouter.shared.bringMainWindowToFront()
+                }
         }
+            .handlesExternalEvents(matching: ["open", "dect", "*"])
             .windowStyle(.hiddenTitleBar)
             .windowToolbarStyle(.unified(showsTitle: false))
             .windowResizability(.contentMinSize)

@@ -162,8 +162,27 @@ final class TableWorkspaceModel: ObservableObject {
         if previewID == id { previewID = nil }
     }
     func openFile(_ file: URL, label: String) {
-        open(ProjectTable(projectID: "", projectDisplayPath: label, fileURL: file,
-                          relativeDataPath: file.lastPathComponent, byteCount: 0, modifiedAt: nil))
+        let std = file.standardizedFileURL
+        open(ProjectTable(projectID: "", projectDisplayPath: label, fileURL: std,
+                          relativeDataPath: std.lastPathComponent, byteCount: 0, modifiedAt: nil))
+    }
+    @discardableResult
+    func openResolvedTable(_ table: ProjectTable) -> GridEditorModel? {
+        if openIDs.contains(table.id), let existing = documents[table.id] {
+            activate(table.id)
+            return existing
+        }
+        // Replace an untouched cold-start initial preview tab (e.g. __beans__.xlsx)
+        // when externally opened via `dect://`, while preserving pinned tabs on warm start.
+        if !split, openIDs.count == 1, let preview = previewID,
+           openIDs[0] == preview, preview != table.id,
+           documents[preview]?.hasPendingChanges == false {
+            retainPane(preview)
+            openIDs.removeAll { $0 == preview }
+            previewID = nil
+        }
+        open(table)
+        return documents[table.id]
     }
     func close(_ id: String) {
         guard let editor = documents[id], !editor.isBusy else { return }
@@ -484,6 +503,7 @@ struct TableWorkspaceView: View {
         openInitial()
     }
     private func openInitial() {
+        guard ExternalOpenRouter.shared.pendingRequests.isEmpty else { return }
         if workspace.openIDs.isEmpty, let table = catalog.selectedTable { workspace.preview(table) }
     }
 }
@@ -605,6 +625,17 @@ final class WorkspaceApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.isTerminatingForUpdate = false
         UpdateInstaller.acknowledgeLaunch()
+        MainActor.assumeIsolated {
+            if !ExternalOpenRouter.shared.pendingRequests.isEmpty || ExternalOpenRouter.shared.errorBannerMessage != nil {
+                ExternalOpenRouter.shared.scheduleWindowActivationForColdStart()
+            }
+        }
+    }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        MainActor.assumeIsolated {
+            ExternalOpenRouter.shared.enqueue(urls: urls)
+            ExternalOpenRouter.shared.scheduleWindowActivationForColdStart()
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -620,6 +651,7 @@ final class WorkspaceApplicationDelegate: NSObject, NSApplicationDelegate {
 
 struct WorkspaceRootView: View {
     @EnvironmentObject private var menuRouter: WorkspaceMenuRouter
+    @ObservedObject private var externalOpen = ExternalOpenRouter.shared
     @StateObject private var updater = AppUpdater()
     @StateObject private var exporter = ExportViewModel()
     @StateObject private var language = LanguageBrowserViewModel()
@@ -671,6 +703,31 @@ struct WorkspaceRootView: View {
             }
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .overlay(alignment: .top) {
+                if let errorMsg = externalOpen.errorBannerMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(errorMsg)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .lineLimit(2)
+                        Button {
+                            externalOpen.errorBannerMessage = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                    .padding(.top, 10)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
 
             // Sleek macOS Translucent Footer Status Strip
             HStack(spacing: 8) {
@@ -854,7 +911,14 @@ struct WorkspaceRootView: View {
             updater.mayRestart = { !workspace.hasPendingChanges && !workspace.isBusy && !exporter.isExporting && !language.isBusy && language.pendingChangeCount == 0 && !comparison.isRunning && !audio.isWriting && !schedule.hasPendingChanges && !schedule.isWriting }
             updater.start()
             WorkspaceApplicationDelegate.hasUnsavedWork = { workspace.hasPendingChanges || workspace.isBusy || exporter.isExporting || language.isBusy || language.pendingChangeCount > 0 || comparison.isRunning || audio.isWriting || schedule.hasPendingChanges || schedule.isWriting || updater.busy }
+            processPendingExternalRequests()
             await cloud.restore()
+        }
+        .onChange(of: externalOpen.pendingRequests) { _, _ in
+            processPendingExternalRequests()
+        }
+        .onChange(of: exporter.hasScanned) { _, ready in
+            if ready { processPendingExternalRequests() }
         }
         .onChange(of: scheduleAvailable) { _, available in
             if !available && section == "schedule" { section = "tables" }
@@ -1077,6 +1141,78 @@ struct WorkspaceRootView: View {
         case .checkForUpdates:
             Task { await updater.check() }
         }
+    }
+
+    private func processPendingExternalRequests() {
+        guard exporter.hasScanned, !externalOpen.pendingRequests.isEmpty else { return }
+        while let request = externalOpen.consumeNext() {
+            handleExternalOpenRequest(request)
+        }
+    }
+
+    private func resolveProject(for request: ExternalOpenRequest) -> ExportProject? {
+        if let projURL = request.projectURL {
+            let projPath = projURL.standardizedFileURL.path
+            if let exact = exporter.projects.first(where: { $0.rootURL.standardizedFileURL.path == projPath }) {
+                return exact
+            }
+            if let nested = exporter.projects
+                .filter({ projPath.hasPrefix($0.rootURL.standardizedFileURL.path + "/") })
+                .max(by: { $0.rootURL.path.count < $1.rootURL.path.count }) {
+                return nested
+            }
+        }
+        let filePath = request.fileURL.standardizedFileURL.path
+        return exporter.projects
+            .filter { filePath.hasPrefix($0.rootURL.standardizedFileURL.path + "/") }
+            .max(by: { $0.rootURL.path.count < $1.rootURL.path.count })
+    }
+
+    private func handleExternalOpenRequest(_ request: ExternalOpenRequest) {
+        cloud.deselect()
+        section = "tables"
+
+        let matchedProject = resolveProject(for: request)
+        if let matchedProject, exporter.selectedID != matchedProject.id {
+            exporter.selectedID = matchedProject.id
+        }
+
+        let stdFile = request.fileURL.standardizedFileURL
+        let table: ProjectTable
+        if let indexed = catalog.tables.first(where: { $0.id == stdFile.path }) {
+            table = indexed
+        } else {
+            let relativePath: String = {
+                if let matchedProject {
+                    let dataPrefix = matchedProject.dataRootURL.standardizedFileURL.path + "/"
+                    if stdFile.path.hasPrefix(dataPrefix) {
+                        return String(stdFile.path.dropFirst(dataPrefix.count))
+                    }
+                    let rootPrefix = matchedProject.rootURL.standardizedFileURL.path + "/"
+                    if stdFile.path.hasPrefix(rootPrefix) {
+                        return String(stdFile.path.dropFirst(rootPrefix.count))
+                    }
+                }
+                return stdFile.lastPathComponent
+            }()
+            let label = matchedProject?.name ?? stdFile.deletingLastPathComponent().lastPathComponent
+            table = ProjectTable(
+                projectID: matchedProject?.id ?? "",
+                projectDisplayPath: label,
+                fileURL: stdFile,
+                relativeDataPath: relativePath,
+                byteCount: 0,
+                modifiedAt: nil
+            )
+        }
+
+        if let editor = workspace.openResolvedTable(table) {
+            catalog.selectTable(table.id, available: exporter.projects)
+            if request.target.hasNavigationIntent {
+                editor.applyExternalTarget(request.target)
+            }
+        }
+        ExternalOpenRouter.shared.bringMainWindowToFront()
     }
     private func exportCurrent() {
         if let project = exporter.selectedProject { runExport(project) }

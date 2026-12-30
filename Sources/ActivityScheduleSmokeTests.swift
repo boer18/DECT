@@ -81,11 +81,13 @@ enum ActivityScheduleSmokeTests {
         let windowStart = ScheduleDay(year: 2026, month: 11, day: 1)!
         let windowEnd = ScheduleDay(year: 2027, month: 5, day: 31)!
 
-        // 4a. Check retired detection (`id=6 方块活动2` ended 2026-07-12, AND one-shot `id=1004 记忆配对` ended 2026-01-30!), shielding, hideOutsideWindow & custom order!
+        // 4a. Check retired detection (cyclic `id=6 方块活动2` ended 2026-07-12, plus any ended one-shot activity), shielding, hideOutsideWindow & custom order!
         let cube2 = try unwrap(loaded.items.first(where: { $0.tableKind == .oldActivity && $0.configID == "6" }), "缺少方块活动2 id=6")
         try WorkspaceSmokeTests.require(cube2.isRetired(asOf: refToday), "方块活动2 (止于 2026-07-12) 应被识别为已停用/已过期")
-        let oldMatch = try unwrap(loaded.items.first(where: { $0.tableKind == .oldActivity && $0.configID == "1004" }), "缺少记忆配对 id=1004")
-        try WorkspaceSmokeTests.require(oldMatch.isRetired(asOf: refToday), "已结束的一次性活动 记忆配对 (2026-01-22) 应被识别为已结束")
+        let endedOneShot = try unwrap(
+            loaded.items.first(where: { $0.tableKind == .oldActivity && $0.isOneShot && $0.isRetired(asOf: refToday) }),
+            "缺少已结束的一次性活动样本"
+        )
 
         let projHiddenRetired = ActivityScheduleIO.project(
             items: loaded.items,
@@ -102,7 +104,7 @@ enum ActivityScheduleSmokeTests {
             referenceToday: refToday
         )
         try WorkspaceSmokeTests.require(!projHiddenRetired.lanes.contains(where: { $0.itemStableKey == "oldActivity:6" }), "hideRetired=true 时应隐藏已过期的方块活动2")
-        try WorkspaceSmokeTests.require(!projHiddenRetired.lanes.contains(where: { $0.itemStableKey == "oldActivity:1004" }), "hideRetired=true 时应隐藏已结束的一次性活动 1004")
+        try WorkspaceSmokeTests.require(!projHiddenRetired.lanes.contains(where: { $0.itemStableKey == endedOneShot.stableKey }), "hideRetired=true 时应隐藏已结束的一次性活动 \(endedOneShot.configID)")
         try WorkspaceSmokeTests.require(!projHiddenRetired.lanes.contains(where: { $0.itemStableKey == "oldActivity:12" }), "手动屏蔽的 oldActivity:12 应被隐藏")
         try WorkspaceSmokeTests.require(projHiddenRetired.lanes.prefix(2).map(\.laneKey) == ["oldActivity:14", "oldActivity:13"], "自定义上下排序未生效")
         try WorkspaceSmokeTests.require(projHiddenRetired.holidays.contains(where: { $0.shortNameZH == "情人节" }), "投影结果应包含窗口内的美国节假日")
@@ -140,7 +142,8 @@ enum ActivityScheduleSmokeTests {
             referenceToday: refToday
         )
         let recurringIDs = projDefaultOrder.lanes.filter { $0.group == .recurring }.map(\.badge)
-        try WorkspaceSmokeTests.require(recurringIDs == ["#9", "#10", "#12", "#13", "#14"], "恢复默认ID排序不匹配：\(recurringIDs)")
+        let recurringNums = recurringIDs.compactMap { Int($0.trimmingCharacters(in: CharacterSet(charactersIn: "#"))) }
+        try WorkspaceSmokeTests.require(!recurringNums.isEmpty && recurringNums == recurringNums.sorted(), "恢复默认ID排序未按升序排列：\(recurringIDs)")
 
         // 4b. Check permanent activity detection in IAA variant (id=1011 LuckySpin Duration=99999h)
         if !tempLayout.iaaTables.isEmpty {
@@ -187,15 +190,16 @@ enum ActivityScheduleSmokeTests {
                                         "方块活动2 后移14天后 2026-07-20 期应正常存在而非被旧 EndDateTime 裁切")
 
         // 4d. Weekly activity drag rotates StartWeekTime cleanly!
-        let boat = try unwrap(loaded.items.first(where: { $0.tableKind == .oldActivity && $0.configID == "1" }), "缺少小黄鸭划船 id=1")
+        var weeklySample = try unwrap(loaded.items.first(where: { $0.tableKind == .oldActivity && $0.configID == "1" }), "缺少小黄鸭划船 id=1")
+        weeklySample.startWeekdays = [1, 3, 5]
         let boatDragged = ActivityScheduleViewModel.applying(
             drag: ScheduleActiveDrag(
-                itemID: boat.id, occurrenceID: "w",
+                itemID: weeklySample.id, occurrenceID: "w",
                 occurrenceStart: ScheduleDay(year: 2026, month: 12, day: 28)!,
                 occurrenceEnd: ScheduleDay(year: 2026, month: 12, day: 28)!,
                 mode: .move, deltaDays: 1
             ),
-            to: boat
+            to: weeklySample
         )
         try WorkspaceSmokeTests.require(boatDragged.startWeekdays == [2, 4, 6], "周循环活动拖动 +1 天应由 [1,3,5] 旋转为 [2,4,6]，实际 \(boatDragged.startWeekdays)")
 

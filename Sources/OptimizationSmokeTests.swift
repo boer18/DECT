@@ -240,7 +240,57 @@ enum OptimizationSmokeTests {
         try WorkspaceSmokeTests.require(editor.parseAndJump(to: "C3") && editor.anchor == GridAddress(row: 2, column: 2),
                                         "快速单元格跳转 (C3) 失败")
 
-        print("全套 P0/P1/P2 优化及专业表格引擎回归通过：可重入写锁、动态 sheet2.xml 多语言读写、单遍 SAX 解析、XLSX 样式/主题色/百分比、实时选区统计、克隆行、快速跳转、Luban 冻结/体检/列排序、查找替换、跨 Sheet 暂存与保存、排期导出及差异对比全部正常。")
+        // External `dect://open` URL scheme parsing, security validation, cross-sheet key locate & tab dedup
+        let encodedMulti = multiFile.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!
+        let validURL = URL(string: "dect://open?file=\(encodedMulti)&key=10&sheet=Items&row=3&col=2")!
+        guard case .request(let parsedReq) = ExternalOpenParser.parse(validURL) else {
+            throw WorkspaceError(message: "有效的 dect://open 链接解析失败")
+        }
+        try WorkspaceSmokeTests.require(parsedReq.fileURL.path == multiFile.standardizedFileURL.path &&
+                                        parsedReq.target.key == "10" &&
+                                        parsedReq.target.sheetName == "Items" &&
+                                        parsedReq.target.row == 3 &&
+                                        parsedReq.target.col == 2,
+                                        "dect://open 参数解析值不匹配")
+
+        // Security checks: reject `..` traversal, non-.xlsx, missing file, non-absolute path
+        let traversalURL = URL(string: "dect://open?file=%2Ftmp%2F..%2Fetc%2Fpasswd.xlsx")!
+        guard case .invalid = ExternalOpenParser.parse(traversalURL) else {
+            throw WorkspaceError(message: "dect://open 未拦截 .. 路径遍历")
+        }
+        let nonXlsxFile = root.appendingPathComponent("note.txt")
+        try "hello".write(to: nonXlsxFile, atomically: true, encoding: .utf8)
+        let badExtURL = URL(string: "dect://open?file=\(nonXlsxFile.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!)")!
+        guard case .invalid = ExternalOpenParser.parse(badExtURL) else {
+            throw WorkspaceError(message: "dect://open 未拒绝非 .xlsx 文件")
+        }
+        let missingURL = URL(string: "dect://open?file=%2Ftmp%2Fdefinitely-missing-\(UUID().uuidString).xlsx")!
+        guard case .invalid = ExternalOpenParser.parse(missingURL) else {
+            throw WorkspaceError(message: "dect://open 未拒绝不存在的本地文件")
+        }
+
+        // Cross-sheet key locate: `UpdatedNote` lives only on Extra!A2 -> auto-switches to Extra and highlights it!
+        editor.load(multiFile, sheetPath: "xl/worksheets/sheet1.xml"); try waitEditor()
+        editor.applyExternalTarget(ExternalTableTarget(sheetName: nil, key: "UpdatedNote", row: nil, col: nil))
+        let crossDeadline = Date().addingTimeInterval(5)
+        while (editor.isBusy || editor.isSearching || editor.snapshot?.sheet.name != "Extra") && Date() < crossDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        try WorkspaceSmokeTests.require(editor.snapshot?.sheet.name == "Extra" &&
+                                        editor.searchText == "UpdatedNote" &&
+                                        editor.anchor == GridAddress(row: 1, column: 0),
+                                        "dect://open 跨 Sheet 关键词自动定位失败：sheet=\(editor.snapshot?.sheet.name ?? "nil") anchor=\(editor.anchor.reference)")
+
+        // Duplicate-tab prevention via TableWorkspaceModel.openResolvedTable
+        let tabWorkspace = TableWorkspaceModel()
+        let demoTable = ProjectTable(projectID: "p1", projectDisplayPath: "Demo", fileURL: multiFile,
+                                     relativeDataPath: "Multi.xlsx", byteCount: 0, modifiedAt: nil)
+        _ = tabWorkspace.openResolvedTable(demoTable)
+        _ = tabWorkspace.openResolvedTable(demoTable)
+        try WorkspaceSmokeTests.require(tabWorkspace.openIDs.count == 1 && tabWorkspace.activeID == demoTable.id,
+                                        "重复唤起同一 .xlsx 打开了多个重复标签页")
+
+        print("全套 P0/P1/P2 优化及专业表格引擎回归通过：可重入写锁、动态 sheet2.xml 多语言读写、单遍 SAX 解析、XLSX 样式/主题色/百分比、实时选区统计、克隆行、快速跳转、Luban 冻结/体检/列排序、查找替换、跨 Sheet 暂存与保存、dect:// 外部唤起定位、排期导出及差异对比全部正常。")
     }
 
     private static func buildSyntheticWorkbook(

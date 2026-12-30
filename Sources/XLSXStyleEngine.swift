@@ -78,18 +78,27 @@ struct GridSheetFormatting: Sendable {
 
     static let empty = GridSheetFormatting()
 
-    func resolvedStyle(for address: GridAddress) -> GridCellStyle? {
-        guard !styles.isEmpty else { return nil }
+    func resolvedStyleIndex(for address: GridAddress) -> Int {
+        guard !styles.isEmpty else { return -1 }
         if let idx = cellStyleIndices[address], styles.indices.contains(idx) {
-            return styles[idx]
+            return idx
         }
         if let idx = rowStyleIndices[address.row], styles.indices.contains(idx) {
-            return styles[idx]
+            return idx
         }
         if let idx = columnStyleIndices[address.column], styles.indices.contains(idx) {
-            return styles[idx]
+            return idx
         }
-        return nil
+        return -1
+    }
+
+    func style(at index: Int) -> GridCellStyle? {
+        styles.indices.contains(index) ? styles[index] : nil
+    }
+
+    func resolvedStyle(for address: GridAddress) -> GridCellStyle? {
+        let idx = resolvedStyleIndex(for: address)
+        return idx >= 0 ? styles[idx] : nil
     }
 
     func mergeRegion(at address: GridAddress) -> GridMergeRegion? {
@@ -503,13 +512,13 @@ private final class StylesSAXDelegate: NSObject, XMLParserDelegate {
             section = name
         case "numFmt" where section == "numFmts":
             if let id = attributes["numFmtId"].flatMap(Int.init), let code = attributes["formatCode"] {
-                numFmts[id] = code
+                numFmts[id] = String(decoding: code.utf8, as: UTF8.self)
             }
         case "font" where section == "fonts":
             curFont = RawFont()
         case "name" where curFont != nil, "rFont" where curFont != nil:
             if let val = attributes["val"]?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
-                curFont?.name = val
+                curFont?.name = String(decoding: val.utf8, as: UTF8.self)
             }
         case "b" where curFont != nil:
             curFont?.bold = attributes["val"] != "0" && attributes["val"] != "false"

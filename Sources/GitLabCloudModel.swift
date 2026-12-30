@@ -41,7 +41,12 @@ final class GitLabCloudModel: ObservableObject {
         guard !restored else { return }
         restored = true
         do {
-            if let token = try CompanyGitLab.savedToken() { _ = await signIn(token, remember: false, restoring: true) }
+            // Read Keychain off the main actor so a pending macOS SecurityAgent prompt
+            // after an ad-hoc rebuild never blocks window creation or cold-start dect:// opens.
+            let token = try await Task.detached(priority: .utility) {
+                try CompanyGitLab.savedToken()
+            }.value
+            if let token { _ = await signIn(token, remember: false, restoring: true) }
         } catch { loginError = error.localizedDescription }
     }
 

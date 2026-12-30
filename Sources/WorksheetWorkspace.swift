@@ -987,6 +987,8 @@ final class GridEditorModel: ObservableObject {
     private var searchDebounce: DispatchWorkItem?
     private(set) var searchMatchSet = Set<GridAddress>()
     private(set) var searchRequest = 0
+    private var pendingExternalTarget: ExternalTableTarget?
+    private var suppressNextSearchTextRefresh = false
 
     // O(1) Cached Luban Semantic Map (rebuilt lazily once per revision)
     private var cachedLubanRoles: [Int: LubanRowRole]?
@@ -1042,6 +1044,12 @@ final class GridEditorModel: ObservableObject {
     func isLubanCommentColumn(_ column: Int) -> Bool {
         ensureLubanCache()
         return cachedLubanCommentCols?.contains(column) == true
+    }
+
+    func resolvedCellStyleIndex(_ address: GridAddress) -> Int {
+        guard showsFormatting, let snapshot else { return -1 }
+        guard let src = sourceAddress(address) else { return -1 }
+        return snapshot.formatting.resolvedStyleIndex(for: src)
     }
 
     func resolvedCellStyle(_ address: GridAddress) -> GridCellStyle? {
@@ -1476,6 +1484,10 @@ final class GridEditorModel: ObservableObject {
     }
 
     func refreshSearch() {
+        if suppressNextSearchTextRefresh {
+            suppressNextSearchTextRefresh = false
+            return
+        }
         searchGeneration += 1
         let generation = searchGeneration
         searchDebounce?.cancel()
@@ -1565,6 +1577,187 @@ final class GridEditorModel: ObservableObject {
         pendingRevealAddress = clamped
         searchRequest += 1
         notifySelectionUpdated(oldRows: oldR, oldCols: oldC, oldAnchor: oldA)
+    }
+
+    /// Applies an external `dect://open` locate request (`sheet`, `row`/`col`, and/or `key`).
+    /// Defers cleanly while the workbook is still loading and supports cross-sheet fallback.
+    func applyExternalTarget(_ target: ExternalTableTarget) {
+        guard target.hasNavigationIntent else { return }
+        if isBusy || snapshot == nil {
+            pendingExternalTarget = target
+            return
+        }
+        guard let snapshot else { return }
+
+        // 1. Switch to explicitly requested sheet first (case-insensitive)
+        if !target.sheetResolved, let requestedSheet = target.sheetName, !requestedSheet.isEmpty {
+            if snapshot.sheet.name.caseInsensitiveCompare(requestedSheet) != .orderedSame {
+                if let matchedSheet = snapshot.sheets.first(where: { $0.name.caseInsensitiveCompare(requestedSheet) == .orderedSame }) {
+                    var next = target
+                    next.sheetResolved = true
+                    pendingExternalTarget = next
+                    load(snapshot.fileURL, sheetPath: matchedSheet.archivePath)
+                    return
+                } else {
+                    message = "未找到名为「\(requestedSheet)」的工作表，已在当前工作表「\(snapshot.sheet.name)」中定位。"
+                    isError = false
+                }
+            }
+        }
+
+        // 2. Locate by keyword (`key`), prioritizing exact match in key columns (A/B) -> exact anywhere -> contains
+        if let rawKey = target.key?.trimmingCharacters(in: .whitespacesAndNewlines), !rawKey.isEmpty {
+            let matches = prioritizedKeyMatches(for: rawKey)
+            if !matches.isEmpty {
+                searchGeneration += 1
+                searchDebounce?.cancel()
+                if searchText != rawKey {
+                    suppressNextSearchTextRefresh = true
+                    searchText = rawKey
+                }
+                searchMatches = matches
+                searchMatchSet = Set(matches)
+                activeSearchIndex = 0
+                isSearching = false
+                let targetAddr: GridAddress
+                if let r = target.row {
+                    let rr = max(0, min(rowCount - 1, r - 1))
+                    let cc = max(0, min(columnCount - 1, (target.col ?? 1) - 1))
+                    targetAddr = GridAddress(row: rr, column: cc)
+                } else {
+                    targetAddr = matches[0]
+                }
+                anchor = targetAddr
+                extent = targetAddr
+                axisSelection = nil
+                pendingRevealAddress = targetAddr
+                searchRequest += 1
+                revision += 1
+                message = "已定位「\(rawKey)」(\(snapshot.sheet.name)!\(targetAddr.reference)，共 \(matches.count) 处匹配)"
+                isError = false
+                return
+            }
+
+            // Cross-sheet automatic fallback when no explicit sheet was pinned
+            let otherSheets = snapshot.sheets.filter { $0.archivePath != snapshot.sheet.archivePath }
+            if target.sheetName == nil && !target.searchedAllSheets && !otherSheets.isEmpty {
+                let fileURL = snapshot.fileURL
+                let currentGen = searchGeneration + 1
+                searchGeneration = currentGen
+                isSearching = true
+                if searchText != rawKey {
+                    suppressNextSearchTextRefresh = true
+                    searchText = rawKey
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    var bestSheet: GridSheet?
+                    var bestRank = Int.max
+                    for sheet in otherSheets {
+                        guard let snap = try? GridWorkbookIO.read(fileURL, sheetPath: sheet.archivePath) else { continue }
+                        let rank = Self.bestMatchRank(for: rawKey, in: snap.cells)
+                        if rank < bestRank {
+                            bestRank = rank
+                            bestSheet = sheet
+                            if rank == 0 { break }
+                        }
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.searchGeneration == currentGen else { return }
+                        self.isSearching = false
+                        if let hitSheet = bestSheet {
+                            var next = target
+                            next.sheetResolved = true
+                            next.searchedAllSheets = true
+                            self.pendingExternalTarget = next
+                            self.load(fileURL, sheetPath: hitSheet.archivePath)
+                        } else {
+                            self.searchMatches = []
+                            self.searchMatchSet = []
+                            self.activeSearchIndex = -1
+                            self.revision += 1
+                            self.message = "未在工作簿中找到「\(rawKey)」"
+                            self.isError = true
+                            if let r = target.row {
+                                let rr = max(0, min(self.rowCount - 1, r - 1))
+                                let cc = max(0, min(self.columnCount - 1, (target.col ?? 1) - 1))
+                                self.jumpTo(GridAddress(row: rr, column: cc))
+                            }
+                        }
+                    }
+                }
+                return
+            }
+
+            // No match anywhere on this sheet
+            searchGeneration += 1
+            searchDebounce?.cancel()
+            if searchText != rawKey {
+                suppressNextSearchTextRefresh = true
+                searchText = rawKey
+            }
+            searchMatches = []
+            searchMatchSet = []
+            activeSearchIndex = -1
+            isSearching = false
+            revision += 1
+            message = "未在工作表「\(snapshot.sheet.name)」中找到「\(rawKey)」"
+            isError = true
+        }
+
+        // 3. Explicit row/col positioning
+        if let r = target.row {
+            let rr = max(0, min(rowCount - 1, r - 1))
+            let cc = max(0, min(columnCount - 1, (target.col ?? 1) - 1))
+            jumpTo(GridAddress(row: rr, column: cc))
+            if target.key == nil {
+                message = "已定位到 \(snapshot.sheet.name)!\(GridAddress(row: rr, column: cc).reference)"
+                isError = false
+            }
+        }
+    }
+
+    private func prioritizedKeyMatches(for query: String) -> [GridAddress] {
+        guard let snapshot else { return [] }
+        let entries = Self.buildSearchEntries(cells: snapshot.cells, changes: changes, insertions: insertions)
+        var exactKeyCol: [GridAddress] = []
+        var exactAny: [GridAddress] = []
+        var containsKeyCol: [GridAddress] = []
+        var containsAny: [GridAddress] = []
+
+        for entry in entries {
+            let trimmed = entry.searchableText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isExact = trimmed.caseInsensitiveCompare(query) == .orderedSame
+                || trimmed.split(separator: "\n").contains(where: { String($0).trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(query) == .orderedSame })
+            if isExact {
+                if entry.address.column <= 1 { exactKeyCol.append(entry.address) }
+                else { exactAny.append(entry.address) }
+            } else if entry.searchableText.localizedCaseInsensitiveContains(query) {
+                if entry.address.column <= 1 { containsKeyCol.append(entry.address) }
+                else { containsAny.append(entry.address) }
+            }
+        }
+        let sortOrder: (GridAddress, GridAddress) -> Bool = { ($0.row, $0.column) < ($1.row, $1.column) }
+        exactKeyCol.sort(by: sortOrder)
+        exactAny.sort(by: sortOrder)
+        containsKeyCol.sort(by: sortOrder)
+        containsAny.sort(by: sortOrder)
+        return exactKeyCol + exactAny + containsKeyCol + containsAny
+    }
+
+    nonisolated private static func bestMatchRank(for query: String, in cells: [GridAddress: GridCell]) -> Int {
+        var best = Int.max
+        for (addr, cell) in cells {
+            let trimmed = cell.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.caseInsensitiveCompare(query) == .orderedSame {
+                let rank = addr.column <= 1 ? 0 : 1
+                if rank < best { best = rank }
+                if best == 0 { return 0 }
+            } else if cell.text.localizedCaseInsensitiveContains(query) || (cell.formulaText?.localizedCaseInsensitiveContains(query) == true) {
+                let rank = addr.column <= 1 ? 2 : 3
+                if rank < best { best = rank }
+            }
+        }
+        return best
     }
 
     @discardableResult
@@ -2043,7 +2236,12 @@ final class GridEditorModel: ObservableObject {
                     self.observedStamp = Self.stamp(value.fileURL)
                     self.anchor = GridAddress(row: 0, column: 0); self.extent = self.anchor
                     self.selectionRevision += 1; self.uiSelectionTick &+= 1; self.revision += 1
-                    self.refreshSearch()
+                    if let pending = self.pendingExternalTarget {
+                        self.pendingExternalTarget = nil
+                        self.applyExternalTarget(pending)
+                    } else {
+                        self.refreshSearch()
+                    }
                 case .failure(let error): self.message = error.localizedDescription; self.isError = true
                 }
             }
@@ -2982,7 +3180,10 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
     var isCoveredMergedCell = false
     var lubanRole: LubanRowRole = .normal
     var isLubanCommentCol = false
-    var xlsxStyle: GridCellStyle?
+    // IMPORTANT: Keep ONLY trivial POD properties on NSCell subclasses!
+    // AppKit's NSCell.copy(with:) still uses NSCopyObject (raw memcpy without ARC retain),
+    // so storing reference/bridged Swift types (like GridCellStyle with String?) causes over-release SIGSEGV on tooltip hover.
+    var xlsxStyleIndex: Int = -1
     var zoomScale: CGFloat = 1.0
     var wrapsLines = false
 
@@ -3085,7 +3286,10 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
             return
         }
 
-        // Data Cell Background Layering
+        // Data Cell Background Layering (resolve style on demand from POD index to remain 100% NSCopyObject-safe)
+        let xlsxStyle: GridCellStyle? = xlsxStyleIndex >= 0
+            ? (controlView as? CellGridTable)?.editor?.snapshot?.formatting.style(at: xlsxStyleIndex)
+            : nil
         if let fillRGBA = xlsxStyle?.fillRGBA {
             Self.cachedColor(forRGBA: fillRGBA).setFill()
             fullRect.fill()
@@ -4562,6 +4766,9 @@ final class FrozenGridView: NSView {
     deinit {
         observations.forEach { NotificationCenter.default.removeObserver($0) }
         fillOptionsObservation?.cancel()
+        MainActor.assumeIsolated {
+            regions.forEach { $0.teardown() }
+        }
     }
 
     private func bindFastModelCallbacks() {
@@ -4719,34 +4926,94 @@ final class FrozenGridView: NSView {
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
     }
 
-    private func revealActiveSearchMatchNow() {
-        guard let address = model.pendingRevealAddress ?? model.activeSearchAddress else { return }
-        guard let region = regions.first(where: {
+    @discardableResult
+    private func revealActiveSearchMatchNow(allowSelfLayout: Bool = true) -> Bool {
+        guard let address = model.pendingRevealAddress ?? model.activeSearchAddress else { return false }
+        guard bounds.width > 20, bounds.height > 20 else { return false }
+        guard let regionIndex = regions.firstIndex(where: {
             $0.range.contains(address.row) &&
             $0.table.tableColumns.contains { $0.identifier.rawValue == String(address.column) }
-        }) else { return }
-        layoutSubtreeIfNeeded()
+        }) else { return false }
+        let region = regions[regionIndex]
+        scrollRestoreGeneration += 1
+        if allowSelfLayout {
+            layoutSubtreeIfNeeded()
+        }
+        region.table.tile()
+        region.alignDocumentToHeader()
+        region.scroll.layoutSubtreeIfNeeded()
+
+        let clip = region.scroll.contentView
+        let vis = clip.bounds
+        guard vis.width > 20, vis.height > 20 else { return false }
+
         let localRow = address.row - region.table.rowOffset
         guard localRow >= 0, localRow < region.table.numberOfRows,
               let localColumn = region.table.tableColumns.firstIndex(where: {
                   $0.identifier.rawValue == String(address.column)
-              }) else { return }
-        region.table.scrollRowToVisible(localRow)
-        region.table.scrollColumnToVisible(localColumn)
+              }) else { return false }
+
+        // Ensure the table document frame covers all rows before clamping scroll bounds.
+        if region.table.numberOfRows > 0 {
+            let lastRowRect = region.table.rect(ofRow: region.table.numberOfRows - 1)
+            if region.table.frame.height < lastRowRect.maxY {
+                region.table.setFrameSize(NSSize(width: region.table.frame.width, height: lastRowRect.maxY))
+            }
+        }
+
+        let cellFrame = region.table.frameOfCell(atColumn: localColumn, row: localRow)
+        let docOrigin = region.table.frame.origin
+        let cellInDoc = cellFrame.offsetBy(dx: docOrigin.x, dy: docOrigin.y)
+        let maxPt = maxScrollOrigin(of: region)
+
+        var target = vis.origin
+        // Center vertically when cell is outside the comfortable middle band
+        if cellInDoc.minY < vis.minY + 36 || cellInDoc.maxY > vis.maxY - 36 {
+            let centeredY = cellInDoc.midY - vis.height * 0.5
+            target.y = min(max(0, centeredY), maxPt.y)
+        }
+        // Bring horizontally into view with generous margin
+        if cellInDoc.minX < vis.minX + 24 {
+            target.x = min(max(0, cellInDoc.minX - 48), maxPt.x)
+        } else if cellInDoc.maxX > vis.maxX - 24 {
+            target.x = min(max(0, cellInDoc.midX - vis.width * 0.5), maxPt.x)
+        }
+
+        clip.setBoundsOrigin(target)
+        region.scroll.reflectScrolledClipView(clip)
+        if regions.count == 4 {
+            sync(from: regionIndex)
+        } else {
+            region.synchronizeHeaderHorizontalOffset()
+        }
+
+        let afterVis = clip.bounds
+        return afterVis.height > 20
+            && cellInDoc.minY >= afterVis.minY - 1
+            && cellInDoc.maxY <= afterVis.maxY + 1
     }
 
     private func revealActiveSearchMatchIfNeeded() {
         guard model.searchRequest != lastSearchRequest else { return }
         lastSearchRequest = model.searchRequest
+        let requestID = model.searchRequest
         guard model.pendingRevealAddress != nil || model.activeSearchAddress != nil else { return }
-        revealActiveSearchMatchNow()
-        // Scroll restoration runs on the next main-loop turn when a search
-        // result updates the grid. Reveal once more after that restoration so
-        // a match far below the current viewport remains visible.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.lastSearchRequest == self.model.searchRequest else { return }
-            self.revealActiveSearchMatchNow()
-            _ = self.model.consumePendingRevealAddress()
+        _ = revealActiveSearchMatchNow()
+        // On cold start or tab switch, SwiftUI may mount FrozenGridView with zero
+        // bounds and NSTableView may finish measuring rows on subsequent layout turns.
+        // Retry across short layout passes and only clear pendingRevealAddress once
+        // the viewport has settled so deep targets (e.g. row 130+) stay centered.
+        let delays: [TimeInterval] = [0.02, 0.10, 0.25]
+        for (idx, delay) in delays.enumerated() {
+            let isFinal = idx == delays.count - 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.lastSearchRequest == requestID,
+                      self.model.searchRequest == requestID else { return }
+                let revealed = self.revealActiveSearchMatchNow()
+                if isFinal || (idx >= 1 && revealed) {
+                    _ = self.model.consumePendingRevealAddress()
+                }
+            }
         }
     }
 
@@ -4765,7 +5032,8 @@ final class FrozenGridView: NSView {
         if signature != key {
             signature = key
             observations.forEach { NotificationCenter.default.removeObserver($0) }; observations = []
-            regions.forEach { $0.scroll.removeFromSuperview() }
+            regions.forEach { $0.teardown() }
+            regions = []
             if r == 0 && c == 0 {
                 // The ordinary view must be one NSTableView. Splitting the row
                 // numbers and data into two scrolling tables causes subtle
@@ -4854,8 +5122,8 @@ final class FrozenGridView: NSView {
                     }
                 }
                 ($0.table.headerView as? GridColumnHeader)?.applyZoom(model.zoom)
-                $0.table.tile()
                 $0.table.reloadData()
+                $0.table.tile()
                 $0.alignDocumentToHeader()
                 $0.table.headerView?.needsDisplay = true
             }
@@ -4868,11 +5136,13 @@ final class FrozenGridView: NSView {
             }
             needsLayout = true
             updateFillOptionsButton()
-            restoreScrollPositions(
-                previousOrigins,
-                previousRegionCount: previousRegionCount,
-                previousSignature: previousSignature,
-                revision: revisionToRestore)
+            if model.pendingRevealAddress == nil && model.searchRequest == lastSearchRequest {
+                restoreScrollPositions(
+                    previousOrigins,
+                    previousRegionCount: previousRegionCount,
+                    previousSignature: previousSignature,
+                    revision: revisionToRestore)
+            }
         } else if lastSelectionRevision != model.selectionRevision {
             let oldRows = lastSelectedRows ?? model.rows
             let oldCols = lastSelectedCols ?? model.columns
@@ -4948,6 +5218,9 @@ final class FrozenGridView: NSView {
             regions[0].scroll.hasHorizontalScroller = true
             regions[0].scroll.hasVerticalScroller = true
             updateFillOptionsButton()
+            if bounds.width > 20, bounds.height > 20, model.pendingRevealAddress != nil {
+                _ = revealActiveSearchMatchNow(allowSelfLayout: false)
+            }
             return
         }
         guard regions.count == 4 else { return }
@@ -4993,6 +5266,9 @@ final class FrozenGridView: NSView {
             freezeHorizontalLine.isHidden = true
         }
         updateFillOptionsButton()
+        if bounds.width > 20, bounds.height > 20, model.pendingRevealAddress != nil {
+            _ = revealActiveSearchMatchNow(allowSelfLayout: false)
+        }
     }
     private func maxScrollOrigin(of region: GridRegion) -> NSPoint {
         let clip = region.scroll.contentView
@@ -5231,6 +5507,15 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         alignDocumentToHeader()
     }
 
+    func teardown() {
+        table.dataSource = nil
+        table.delegate = nil
+        table.editor = nil
+        scroll.frozenHost = nil
+        scroll.editor = nil
+        scroll.removeFromSuperview()
+    }
+
     func alignDocumentToHeader() {
         let topInset = table.headerView?.frame.height ?? 0
         guard topInset > 0 else {
@@ -5288,6 +5573,7 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         if c < 0 {
             field.isRowHeader = true
             field.isRowSelected = model.rows.contains(r)
+            field.xlsxStyleIndex = -1
             field.drawsBackground = false
             field.usesSingleLineMode = true
             field.isScrollable = true
@@ -5303,12 +5589,13 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         field.isSearchMatch = !model.searchMatchSet.isEmpty && model.searchMatchSet.contains(address)
         field.isActiveSearchMatch = !model.searchMatchSet.isEmpty && model.activeSearchAddress == address
         if model.showsFormatting {
-            let style = model.resolvedCellStyle(address)
+            let styleIdx = model.resolvedCellStyleIndex(address)
             let role = model.lubanRowRole(r)
-            field.xlsxStyle = style
+            field.xlsxStyleIndex = styleIdx
             field.lubanRole = role
             field.isLubanCommentCol = model.isLubanCommentColumn(c)
             if tableView.editedRow == row {
+                let style = styleIdx >= 0 ? model.snapshot?.formatting.style(at: styleIdx) : nil
                 let editorPt = style?.fontSize ?? (role == .typeHeader ? 12.5 : 13.5)
                 let targetFont = ProSpreadsheetTextFieldCell.resolveCachedFont(
                     name: role == .typeHeader ? nil : style?.fontName,
@@ -5328,7 +5615,7 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
                 field.isCoveredMergedCell = false
             }
         } else {
-            field.xlsxStyle = nil
+            field.xlsxStyleIndex = -1
             field.lubanRole = .normal
             field.isLubanCommentCol = false
             field.isCoveredMergedCell = false
