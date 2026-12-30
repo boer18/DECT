@@ -3287,7 +3287,7 @@ final class ProSpreadsheetTextFieldCell: NSTextFieldCell {
         }
     }
 }
-final class CellGridTable: NSTableView, NSTextInputClient {
+class CellGridTable: NSTableView, NSTextInputClient {
     override class var isCompatibleWithResponsiveScrolling: Bool { true }
     weak var editor: GridEditorModel?
 
@@ -4771,16 +4771,18 @@ final class FrozenGridView: NSView {
                 // numbers and data into two scrolling tables causes subtle
                 // one-row drift from independent header/clip-view geometry.
                 regions = [GridRegion(model, rows: 0..<model.rowCount,
-                                      columns: -1..<model.columnCount, header: true)]
+                                      columns: -1..<model.columnCount, header: true, isFrozenSplit: false)]
             } else {
                 regions = [
-                    GridRegion(model, rows: 0..<r, columns: -1..<c, header: true),
-                    GridRegion(model, rows: 0..<r, columns: c..<model.columnCount, header: true),
-                    GridRegion(model, rows: r..<model.rowCount, columns: -1..<c, header: r == 0),
-                    GridRegion(model, rows: r..<model.rowCount, columns: c..<model.columnCount, header: r == 0)
+                    GridRegion(model, rows: 0..<r, columns: -1..<c, header: true, isFrozenSplit: true),
+                    GridRegion(model, rows: 0..<r, columns: c..<model.columnCount, header: true, isFrozenSplit: true),
+                    GridRegion(model, rows: r..<model.rowCount, columns: -1..<c, header: r == 0, isFrozenSplit: true),
+                    GridRegion(model, rows: r..<model.rowCount, columns: c..<model.columnCount, header: r == 0, isFrozenSplit: true)
                 ]
             }
             for (index, region) in regions.enumerated() {
+                region.scroll.frozenHost = regions.count == 4 ? self : nil
+                region.scroll.regionIndex = index
                 addSubview(region.scroll)
                 region.scroll.contentView.postsBoundsChangedNotifications = true
                 observations.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
@@ -4795,6 +4797,16 @@ final class FrozenGridView: NSView {
                         }
                     }
                 })
+                if regions.count == 4 {
+                    observations.append(NotificationCenter.default.addObserver(forName: NSScrollView.didLiveScrollNotification,
+                        object: region.scroll, queue: nil) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.updateFillOptionsButton()
+                            self.sync(from: index)
+                        }
+                    })
+                }
             }
             if regions.count == 1 {
                 regions[0].scroll.hasHorizontalScroller = true
@@ -4982,25 +4994,116 @@ final class FrozenGridView: NSView {
         }
         updateFillOptionsButton()
     }
-    func sync(from index: Int) {
-        guard !syncing, regions.count == 4 else { return }
+    private func maxScrollOrigin(of region: GridRegion) -> NSPoint {
+        let clip = region.scroll.contentView
+        let docFrame = region.scroll.documentView?.frame ?? .zero
+        return NSPoint(
+            x: max(0, docFrame.maxX - clip.bounds.width),
+            y: max(0, docFrame.maxY - clip.bounds.height)
+        )
+    }
+
+    private func applyOrigin(_ target: NSPoint, to region: GridRegion) {
+        let clip = region.scroll.contentView
+        let maxPt = maxScrollOrigin(of: region)
+        let clamped = NSPoint(
+            x: min(max(0, target.x), maxPt.x),
+            y: min(max(0, target.y), maxPt.y)
+        )
+        if abs(clip.bounds.origin.x - clamped.x) > 0.05 || abs(clip.bounds.origin.y - clamped.y) > 0.05 {
+            clip.setBoundsOrigin(clamped)
+            region.scroll.reflectScrolledClipView(clip)
+        }
+        region.synchronizeHeaderHorizontalOffset()
+    }
+
+    /// Synchronously drives all linked frozen & unfrozen panes in a single CATransaction
+    /// so trackpad 120Hz gestures, momentum ticks, and mouse wheels NEVER detach frozen columns or rows.
+    func handleFrozenScrollWheel(_ event: NSEvent, from index: Int) {
+        guard regions.count == 4, regions.indices.contains(index) else { return }
+        let multiplier: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 4.0
+        let dx = -event.scrollingDeltaX * multiplier
+        let dy = -event.scrollingDeltaY * multiplier
+        guard abs(dx) > 0.001 || abs(dy) > 0.001 else { return }
+
         syncing = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer {
+            CATransaction.commit()
+            syncing = false
+            updateFillOptionsButton()
+        }
+
+        // 1. Vertical scroll (locked across left/right siblings!)
+        if abs(dy) > 0.001 {
+            let scrollTopBand = (index == 0 || index == 1) && !regions[0].scroll.isHidden && maxScrollOrigin(of: regions[0]).y > 0.5
+            let leftIdx = scrollTopBand ? 0 : 2
+            let rightIdx = scrollTopBand ? 1 : 3
+            let sharedMaxY = min(maxScrollOrigin(of: regions[leftIdx]).y, maxScrollOrigin(of: regions[rightIdx]).y)
+            let baseY = regions[rightIdx].scroll.contentView.bounds.origin.y
+            let targetY = min(max(0, baseY + dy), sharedMaxY)
+            for idx in [leftIdx, rightIdx] {
+                var pt = regions[idx].scroll.contentView.bounds.origin
+                pt.y = targetY
+                applyOrigin(pt, to: regions[idx])
+            }
+        }
+
+        // 2. Horizontal scroll (locked across top/bottom siblings!)
+        if abs(dx) > 0.001 {
+            let scrollLeftBand = (index == 0 || index == 2) && maxScrollOrigin(of: regions[2]).x > 0.5
+            let topIdx = scrollLeftBand ? 0 : 1
+            let botIdx = scrollLeftBand ? 2 : 3
+            let topVisible = !regions[topIdx].scroll.isHidden
+            let sharedMaxX = topVisible
+                ? min(maxScrollOrigin(of: regions[topIdx]).x, maxScrollOrigin(of: regions[botIdx]).x)
+                : maxScrollOrigin(of: regions[botIdx]).x
+            let baseX = regions[botIdx].scroll.contentView.bounds.origin.x
+            let targetX = min(max(0, baseX + dx), sharedMaxX)
+            for idx in (topVisible ? [topIdx, botIdx] : [botIdx]) {
+                var pt = regions[idx].scroll.contentView.bounds.origin
+                pt.x = targetX
+                applyOrigin(pt, to: regions[idx])
+            }
+        }
+    }
+
+    func sync(from index: Int) {
+        guard !syncing, regions.count == 4, regions.indices.contains(index) else { return }
+        syncing = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer {
+            CATransaction.commit()
+            syncing = false
+        }
         let source = regions[index].scroll.contentView.bounds.origin
         for other in 0..<4 where other != index {
+            if regions[other].scroll.isHidden { continue }
             var point = regions[other].scroll.contentView.bounds.origin
-            if index % 2 == other % 2 { point.x = source.x }
-            if index / 2 == other / 2 { point.y = source.y }
-            regions[other].scroll.contentView.scroll(to: point)
-            regions[other].scroll.reflectScrolledClipView(regions[other].scroll.contentView)
+            var changed = false
+            if index % 2 == other % 2 && abs(point.x - source.x) > 0.05 {
+                point.x = source.x
+                changed = true
+            }
+            if index / 2 == other / 2 && abs(point.y - source.y) > 0.05 {
+                point.y = source.y
+                changed = true
+            }
+            if changed {
+                applyOrigin(point, to: regions[other])
+            }
         }
-        syncing = false
-        regions.forEach { $0.synchronizeHeaderHorizontalOffset() }
+        regions[index].synchronizeHeaderHorizontalOffset()
     }
 }
 
-final class WorksheetScrollView: NSScrollView {
+class WorksheetScrollView: NSScrollView {
     override class var isCompatibleWithResponsiveScrolling: Bool { true }
     weak var editor: GridEditorModel?
+    weak var frozenHost: FrozenGridView?
+    var regionIndex: Int = 0
     override func magnify(with event: NSEvent) {
         if let tv = documentView as? NSTableView, tv.editedRow >= 0 {
             window?.makeFirstResponder(tv)
@@ -5016,7 +5119,14 @@ final class WorksheetScrollView: NSScrollView {
             return
         }
 
-        // Native 120Hz ProMotion responsive trackpad scrolling!
+        // In frozen 4-pane mode, drive all linked panes synchronously inside one CATransaction
+        // so frozen columns & rows never detach from the scrolling body.
+        if let frozenHost, frozenHost.regions.count == 4 {
+            frozenHost.handleFrozenScrollWheel(event, from: regionIndex)
+            return
+        }
+
+        // Native 120Hz ProMotion responsive trackpad scrolling for single-pane sheets!
         // Only intercept horizontal edge overscroll when embedded inside an outer multi-table ScrollView
         // so the outer pane switcher doesn't steal horizontal scroll at table edges.
         if event.hasPreciseScrollingDeltas {
@@ -5055,12 +5165,20 @@ final class WorksheetScrollView: NSScrollView {
     }
 }
 
+final class FrozenWorksheetScrollView: WorksheetScrollView {
+    override class var isCompatibleWithResponsiveScrolling: Bool { false }
+}
+
+final class FrozenCellGridTable: CellGridTable {
+    override class var isCompatibleWithResponsiveScrolling: Bool { false }
+}
+
 @MainActor
 final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
     let model: GridEditorModel
     let range: Range<Int>
-    let scroll = WorksheetScrollView()
-    let table = CellGridTable()
+    let scroll: WorksheetScrollView
+    let table: CellGridTable
 
     override func responds(to aSelector: Selector) -> Bool {
         if aSelector == #selector(NSTableViewDelegate.tableView(_:heightOfRow:)) {
@@ -5069,11 +5187,15 @@ final class GridRegion: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         return super.responds(to: aSelector)
     }
 
-    init(_ model: GridEditorModel, rows: Range<Int>, columns: Range<Int>, header: Bool) {
+    init(_ model: GridEditorModel, rows: Range<Int>, columns: Range<Int>, header: Bool, isFrozenSplit: Bool = false) {
         self.model = model; range = rows
+        self.scroll = isFrozenSplit ? FrozenWorksheetScrollView() : WorksheetScrollView()
+        self.table = isFrozenSplit ? FrozenCellGridTable() : CellGridTable()
         super.init()
         scroll.editor = model
         scroll.minMagnification = 0.5; scroll.maxMagnification = 2.5
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsetsZero
         scroll.wantsLayer = true
         scroll.contentView.wantsLayer = true
         table.editor = model; table.rowOffset = rows.lowerBound; table.columnOffset = columns.lowerBound

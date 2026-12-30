@@ -340,7 +340,8 @@ private final class GanttWindowCalendarCache {
 }
 
 private final class GanttScrollView: NSScrollView {
-    override class var isCompatibleWithResponsiveScrolling: Bool { true }
+    // Keep synchronized with left lane sidebar & top date ruler on every VSync frame without off-thread drift.
+    override class var isCompatibleWithResponsiveScrolling: Bool { false }
     var currentDayWidth: (() -> CGFloat)?
     var onZoomChange: ((CGFloat) -> Void)?
 

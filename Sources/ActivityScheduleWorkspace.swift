@@ -1054,39 +1054,55 @@ final class ActivityScheduleViewModel: ObservableObject {
 final class VerticalScrollSync: ObservableObject {
     private weak var leftScroll: NSScrollView?
     private weak var rightScroll: NSScrollView?
-    private var leftObserver: NSObjectProtocol?
-    private var rightObserver: NSObjectProtocol?
+    private var leftObservers: [NSObjectProtocol] = []
+    private var rightObservers: [NSObjectProtocol] = []
     private var syncing = false
 
     deinit {
-        if let leftObserver { NotificationCenter.default.removeObserver(leftObserver) }
-        if let rightObserver { NotificationCenter.default.removeObserver(rightObserver) }
+        leftObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        rightObservers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
     func register(scrollView: NSScrollView, side: Int) {
         scrollView.contentView.postsBoundsChangedNotifications = true
         if side == 0 {
             guard leftScroll !== scrollView else { return }
-            if let leftObserver { NotificationCenter.default.removeObserver(leftObserver) }
+            leftObservers.forEach { NotificationCenter.default.removeObserver($0) }
+            leftObservers = []
             leftScroll = scrollView
-            leftObserver = NotificationCenter.default.addObserver(
+            leftObservers.append(NotificationCenter.default.addObserver(
                 forName: NSView.boundsDidChangeNotification,
                 object: scrollView.contentView,
                 queue: nil
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.sync(from: 0) }
-            }
+            })
+            leftObservers.append(NotificationCenter.default.addObserver(
+                forName: NSScrollView.didLiveScrollNotification,
+                object: scrollView,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sync(from: 0) }
+            })
         } else {
             guard rightScroll !== scrollView else { return }
-            if let rightObserver { NotificationCenter.default.removeObserver(rightObserver) }
+            rightObservers.forEach { NotificationCenter.default.removeObserver($0) }
+            rightObservers = []
             rightScroll = scrollView
-            rightObserver = NotificationCenter.default.addObserver(
+            rightObservers.append(NotificationCenter.default.addObserver(
                 forName: NSView.boundsDidChangeNotification,
                 object: scrollView.contentView,
                 queue: nil
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.sync(from: 1) }
-            }
+            })
+            rightObservers.append(NotificationCenter.default.addObserver(
+                forName: NSScrollView.didLiveScrollNotification,
+                object: scrollView,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sync(from: 1) }
+            })
         }
     }
 
@@ -1096,10 +1112,13 @@ final class VerticalScrollSync: ObservableObject {
               let target = (sourceSide == 0 ? rightScroll : leftScroll) else { return }
         let y = source.contentView.bounds.origin.y
         let targetOrigin = target.contentView.bounds.origin
-        guard abs(targetOrigin.y - y) > 0.5 else { return }
+        guard abs(targetOrigin.y - y) > 0.25 else { return }
         syncing = true
-        target.contentView.scroll(to: NSPoint(x: targetOrigin.x, y: y))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        target.contentView.setBoundsOrigin(NSPoint(x: targetOrigin.x, y: y))
         target.reflectScrolledClipView(target.contentView)
+        CATransaction.commit()
         syncing = false
     }
 }

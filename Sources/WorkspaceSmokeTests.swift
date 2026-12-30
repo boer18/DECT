@@ -384,6 +384,34 @@ enum WorkspaceSmokeTests {
                     abs(frozenTopBody.scroll.contentView.bounds.origin.x - frozenScrollableBody.scroll.contentView.bounds.origin.x) < 1 &&
                     abs(frozenHeaderClip.bounds.origin.x - frozenTopBody.scroll.contentView.bounds.origin.x) < 1,
                     "冻结表格横向滚动后顶部列标题未跟随")
+
+        // Verify column-only freeze (frozenRows=0, frozenColumns=2) vertical lockstep scrolling on large tables!
+        let largeCells = Dictionary(uniqueKeysWithValues: (0..<220).flatMap { row in
+            (0..<10).map { col in
+                (GridAddress(row: row, column: col), GridCell(text: "R\(row)C\(col)", formula: false))
+            }
+        })
+        editor.setZoom(1.0)
+        editor.snapshot = GridSnapshot(
+            fileURL: URL(fileURLWithPath: "/tmp/grid-frozen-cols-smoke.xlsx"),
+            fingerprint: Data(), sheets: [sheet], sheet: sheet, cells: largeCells,
+            rowCount: 220, columnCount: 10)
+        editor.frozenRows = 0; editor.frozenColumns = 2; editor.revision += 1
+        grid.update(); grid.layoutSubtreeIfNeeded()
+        try require(grid.regions.count == 4, "仅冻结前几列时未拆分为 4 区域")
+        let frozenLeft = grid.regions[2]
+        let unfrozenRight = grid.regions[3]
+        if let cgDown = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: -240, wheel2: 0, wheel3: 0),
+           let evDown = NSEvent(cgEvent: cgDown) {
+            unfrozenRight.scroll.scrollWheel(with: evDown)
+            try require(unfrozenRight.scroll.contentView.bounds.origin.y >= 200 &&
+                        abs(frozenLeft.scroll.contentView.bounds.origin.y - unfrozenRight.scroll.contentView.bounds.origin.y) < 0.5,
+                        "冻结前几列后在右侧滚动时冻结列未同步：left=\(frozenLeft.scroll.contentView.bounds.origin.y) right=\(unfrozenRight.scroll.contentView.bounds.origin.y)")
+            frozenLeft.scroll.scrollWheel(with: evDown)
+            try require(frozenLeft.scroll.contentView.bounds.origin.y >= 440 &&
+                        abs(frozenLeft.scroll.contentView.bounds.origin.y - unfrozenRight.scroll.contentView.bounds.origin.y) < 0.5,
+                        "冻结前几列后在冻结列区域滚动时未冻结列未同步：left=\(frozenLeft.scroll.contentView.bounds.origin.y) right=\(unfrozenRight.scroll.contentView.bounds.origin.y)")
+        }
         window.orderOut(nil)
     }
 

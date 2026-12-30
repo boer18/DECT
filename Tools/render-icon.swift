@@ -1,36 +1,80 @@
 import AppKit
+import Foundation
 
-// Native vector rendering of Assets/AppIcon.svg, preserving transparent corners.
-// Keep the geometry and colors identical to the editable SVG master.
+// Native vector rendering of Assets/AppIcon.svg, aligned to the Skillhub & PMTGAB macOS icon design system:
+// 820x820 rounded macOS squircle tile + soft drop shadow + 3-card diagonal cascade + crisp spreadsheet glyph.
 let output = CommandLine.arguments[1]
-let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1024, pixelsHigh: 1024,
-    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-let context = NSGraphicsContext(bitmapImageRep: bitmap)!
+let size = 1024
+
+func srgb(_ red: Int, _ green: Int, _ blue: Int, alpha: CGFloat = 1) -> NSColor {
+    NSColor(srgbRed: CGFloat(red) / 255, green: CGFloat(green) / 255, blue: CGFloat(blue) / 255, alpha: alpha)
+}
+
+let bitmap = NSBitmapImageRep(
+    bitmapDataPlanes: nil,
+    pixelsWide: size,
+    pixelsHigh: size,
+    bitsPerSample: 8,
+    samplesPerPixel: 4,
+    hasAlpha: true,
+    isPlanar: false,
+    colorSpaceName: .deviceRGB,
+    bytesPerRow: 0,
+    bitsPerPixel: 0
+)!
+
 NSGraphicsContext.saveGraphicsState()
-NSGraphicsContext.current = context
-let cg = context.cgContext
-cg.translateBy(x: 0, y: 1024)
-cg.scaleBy(x: 1, y: -1)
-cg.setFillColor(NSColor.white.cgColor)
-cg.addPath(CGPath(roundedRect: CGRect(x: 64, y: 64, width: 896, height: 896),
-    cornerWidth: 200, cornerHeight: 200, transform: nil))
-cg.fillPath()
-cg.saveGState()
-cg.addPath(CGPath(roundedRect: CGRect(x: 244, y: 272, width: 536, height: 480),
-    cornerWidth: 52, cornerHeight: 52, transform: nil))
-cg.clip()
-let colors = [
-    CGColor(red: 57/255.0, green: 149/255.0, blue: 246/255.0, alpha: 1),
-    CGColor(red: 20/255.0, green: 102/255.0, blue: 222/255.0, alpha: 1)
-] as CFArray
-let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1])!
-cg.drawLinearGradient(gradient, start: CGPoint(x: 244, y: 272),
-    end: CGPoint(x: 672.8, y: 752), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-cg.setFillColor(NSColor.white.cgColor)
-cg.fill(CGRect(x: 244, y: 400, width: 536, height: 20))
-cg.fill(CGRect(x: 244, y: 566, width: 536, height: 20))
-cg.fill(CGRect(x: 432, y: 420, width: 20, height: 332))
-cg.restoreGState()
+NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)!
+
+// 1. Soft macOS tile drop shadow matching Skillhub & PMTGAB
+let shadow = NSShadow()
+shadow.shadowColor = srgb(14, 44, 96, alpha: 0.24)
+shadow.shadowBlurRadius = 42
+shadow.shadowOffset = NSSize(width: 0, height: -25)
+shadow.set()
+
+// 2. Signature 820x820 macOS squircle tile with -57deg vibrant Apple Sky-Azure gradient
+let tile = NSBezierPath(roundedRect: NSRect(x: 102, y: 114, width: 820, height: 820), xRadius: 178, yRadius: 178)
+NSGradient(starting: srgb(57, 155, 250), ending: srgb(18, 96, 218))!.draw(in: tile, angle: -57)
+NSShadow().set()
+
+// 3. Exact 3-card diagonal cascade matching Skillhub & PMTGAB geometry (360x238, r=48)
+let cards: [(Int, CGFloat, CGFloat, NSColor)] = [
+    (0, 298, 345, srgb(142, 201, 255)),
+    (1, 341, 407, srgb(204, 231, 255)),
+    (2, 384, 469, srgb(248, 251, 255))
+]
+
+for (index, x, y, tint) in cards {
+    let card = NSBezierPath(roundedRect: NSRect(x: x, y: y, width: 360, height: 238), xRadius: 48, yRadius: 48)
+    tint.setFill()
+    card.fill()
+
+    if index == 2 {
+        // Airy, minimal rounded-pill spreadsheet grid centered inside the crisp white front card
+        let gx = x + 66
+        let gw: CGFloat = 228
+        let gap: CGFloat = 13
+        let leftW: CGFloat = 76
+        let rightW: CGFloat = gw - leftW - gap
+
+        // Top header bar (deep brand azure)
+        srgb(22, 108, 226).setFill()
+        NSBezierPath(roundedRect: NSRect(x: gx, y: y + 150, width: gw, height: 36), xRadius: 12, yRadius: 12).fill()
+
+        // Row 1 (medium-deep key cell + medium value cell)
+        srgb(54, 146, 246).setFill()
+        NSBezierPath(roundedRect: NSRect(x: gx, y: y + 100, width: leftW, height: 37), xRadius: 11, yRadius: 11).fill()
+        srgb(92, 173, 252).setFill()
+        NSBezierPath(roundedRect: NSRect(x: gx + leftW + gap, y: y + 100, width: rightW, height: 37), xRadius: 11, yRadius: 11).fill()
+
+        // Row 2 (medium key cell + soft progressive value cell)
+        srgb(92, 173, 252).setFill()
+        NSBezierPath(roundedRect: NSRect(x: gx, y: y + 50, width: leftW, height: 37), xRadius: 11, yRadius: 11).fill()
+        srgb(148, 204, 255).setFill()
+        NSBezierPath(roundedRect: NSRect(x: gx + leftW + gap, y: y + 50, width: rightW, height: 37), xRadius: 11, yRadius: 11).fill()
+    }
+}
+
 NSGraphicsContext.restoreGraphicsState()
 try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output))
